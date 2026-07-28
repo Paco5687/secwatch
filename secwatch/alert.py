@@ -35,6 +35,8 @@ RULE_TITLE = {
     "host_ldpreload": "ld.so.preload changed (rootkit hook)",
     "host_boothook": "boot/login hook changed",
     "host_shellrc": "shell rc file changed",
+    "posture_shift": "HOST POSTURE CHANGED (several things at once)",
+    "task_died": "secwatch subsystem crashed (auto-restarting)",
     "host_uid0": "New root-equivalent (UID 0) account",
     "webshell_dropped": "Webshell / script dropped in web dir",
     "ransomware_canary": "Canary file tampered (ransomware?)",

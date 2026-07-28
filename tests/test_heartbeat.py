@@ -18,13 +18,28 @@ def test_healthy_pings_up_url(monkeypatch):
     assert "status=up" in calls[0] and calls[0].startswith("http://kuma/api/push/abc?")
 
 
-def test_kuma_url_with_existing_query_appends_with_amp(monkeypatch):
+def test_full_kuma_url_overrides_status_no_duplicates(monkeypatch):
+    # user pastes Kuma's suggested URL verbatim — status/msg get SET, not appended
     calls = _capture(monkeypatch)
-    monkeypatch.setattr(config, "HEARTBEAT_URL", "http://kuma/api/push/abc?status=up")
+    monkeypatch.setattr(config, "HEARTBEAT_URL",
+                        "http://kuma/api/push/abc?status=up&msg=OK&ping=")
     healthwatch.STATE.update(status="ok", checks={})
     heartbeat.send_once()
-    # our status is merged via '&' when the base already carries a query
-    assert calls[0].count("?") == 1 and "&status=up" in calls[0]
+    assert calls[0].count("status=") == 1        # not duplicated
+    assert "ping=" in calls[0]                    # other params preserved
+
+
+def test_degraded_not_shadowed_by_base_status_up(monkeypatch):
+    # THE important one: a degraded ping must say down even if the base URL carries
+    # ?status=up (Kuma's default) — otherwise the alive-but-broken alert never fires
+    calls = _capture(monkeypatch)
+    monkeypatch.setattr(config, "HEARTBEAT_URL",
+                        "http://kuma/api/push/abc?status=up&msg=OK&ping=")
+    monkeypatch.setattr(config, "HEARTBEAT_FAIL_URL", "")
+    healthwatch.STATE.update(status="degraded", checks={"db": {"ok": False}})
+    heartbeat.send_once()
+    assert "status=down" in calls[0]
+    assert "status=up" not in calls[0]            # the base's up was overridden
 
 
 def test_degraded_pings_down_and_names_failing_check(monkeypatch):

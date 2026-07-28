@@ -188,12 +188,29 @@ const CAT_META = {
   cve:    {label: "CVE",    sub: "image vulnerabilities", go: () => nav("vulns")},
   system: {label: "SYSTEM", sub: "self-checks", go: () => nav("system")},
 };
+// Severity means "this needs YOU", not "a lot happened". High-severity events that
+// were auto-banned/blocked are a defence SUCCESS — showing CRITICAL for them is how
+// a dashboard teaches you to ignore it. Only unhandled events escalate.
 function catState(c) {
   if (c.state) return c.state;                       // server-decided (cve/system)
-  if (c.high) return ["CRITICAL", "st-critical", "on-crit"];
-  if (c.medium) return ["ALERT", "st-alert", "on-serious"];
+  if (c.unhandled) return ["NEEDS REVIEW", "st-critical", "on-crit"];
+  if (c.high) return ["DEFENDED", "st-secure", "on-good"];   // detected + blocked
+  if (c.medium) return ["WATCH", "st-watch", "on-warn"];
   if (c.low) return ["WATCH", "st-watch", "on-warn"];
   return ["NOMINAL", "st-secure", "on-good"];
+}
+
+// Say what actually happened, and name the rule that DROVE the state (not merely
+// the most frequent one — that used to label a CRITICAL tile with a medium rule).
+function catSub(c) {
+  if (c.unhandled) {
+    return `${c.unhandled} need${c.unhandled === 1 ? "s" : ""} review` +
+           (c.top_unhandled ? ` · ${c.top_unhandled}` : "");
+  }
+  if (c.handled) return `${c.handled} blocked · nothing to action`;
+  if (c.count) return `${c.count} event${c.count === 1 ? "" : "s"}` +
+                      (c.top ? ` · ${c.top}` : "");
+  return "no events";
 }
 VIEWS.overview = {
   title: "Overview",
@@ -222,12 +239,12 @@ VIEWS.overview = {
       const [word, cls, seg] = catState(c);
       const total = c.count || 0;
       const lit = c.state ? 8
-        : total ? Math.min(8, Math.ceil(Math.log2(total + 1)) + (c.high ? 4 : c.medium ? 2 : 0))
+        : total ? Math.min(8, Math.ceil(Math.log2(total + 1)) + (c.unhandled ? 4 : c.medium ? 2 : 0))
         : 1;   // healthy heartbeat: one lit segment
       const segClass = total || c.state ? seg : "on-good";
       const segs = Array.from({length: 8}, (_, i) =>
         `<i class="${i < lit ? segClass : ""}"></i>`).join("");
-      const sub = c.sub || (total ? `${total} event${total > 1 ? "s" : ""}${c.top ? " · " + c.top : ""}` : meta.sub);
+      const sub = c.sub || (total || c.state ? catSub(c) : meta.sub);
       return `<div class="card catcard" data-cat="${key}">
         <div class="catname">${meta.label}</div>
         <div class="catstate ${cls}">${word}</div>
@@ -539,19 +556,11 @@ VIEWS.vulns = {
   async render() {
     const v = await jget("api/vulnerabilities");
     if (!v.total) { $("view").innerHTML = `<div class="card"><div class="empty">No findings yet — the scan (host OS packages + any container images) runs on a schedule; give it a few minutes on first boot while it fetches the vuln database.</div></div>`; return; }
-    const byImg = {};
-    for (const r of v.vulnerabilities) {
-      byImg[r.image] = byImg[r.image] || {n: 0, crit: 0, kev: 0};
-      byImg[r.image].n++;
-      if (r.severity === "CRITICAL") byImg[r.image].crit++;
-      if (r.in_kev) byImg[r.image].kev++;
-    }
     const kevRows = v.vulnerabilities.filter(r => r.in_kev).slice(0, 12).map(r =>
       `<div class="finding sev-high"><div class="ft">${esc(r.cve)} — ${esc(r.image)}</div>
        <div class="fa">${esc(r.pkg)} ${esc(r.installed)} · ${r.fixed ? "fix: " + esc(r.fixed) : "no fix yet"}</div></div>`).join("");
-    const imgRows = Object.entries(byImg).sort((a, b) => b[1].kev - a[1].kev || b[1].crit - a[1].crit)
-      .map(([img, s]) => `<div class="row"><span class="mono">${esc(img)}</span>
-        <span class="n">${s.n} findings${s.crit ? " · " + s.crit + " critical" : ""}${s.kev ? " · " + s.kev + " KEV" : ""}</span></div>`).join("");
+    const imgRows = (v.by_image || []).map(s => `<div class="row"><span class="mono">${esc(s.image)}</span>
+        <span class="n">${s.findings} findings${s.critical ? " · " + s.critical + " critical" : ""}${s.kev ? " · " + s.kev + " KEV" : ""}</span></div>`).join("");
     $("view").innerHTML =
       `<div class="card" style="margin-bottom:12px">
         <div class="cardhead">

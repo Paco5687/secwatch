@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (__version__, auth, auditwatch, authwatch, ban, cluster,
                config, cvewatch, db, detect, dockerwatch, fimwatch, healthwatch,
                heartbeat, hostwatch, kernwatch, llm_analysis, logsources, metrics,
-               notifiers, parser, procwatch, tailer, update)
+               notifiers, parser, posture, procwatch, tailer, update)
 
 log = logging.getLogger("secwatch.web")
 
@@ -299,6 +299,39 @@ def _watch(task: asyncio.Task):
         log.error("background task %r died: %r", task.get_name(), exc, exc_info=exc)
 
 
+async def _supervised(name, factory, engine=None):
+    """Run a background task forever, restarting it if it crashes — and SAY SO.
+
+    Without this a transient fault (e.g. 'database is locked' during a restart
+    handoff) kills a task permanently: `maintenance` dying means ban expiry and
+    edge reconciliation silently stop until someone notices and restarts. A
+    security tool must not lose a subsystem quietly, so a crash both respawns
+    (exponential backoff, capped) and emits a high-severity event that alerts.
+    """
+    delay = 5
+    while True:
+        try:
+            await factory()
+            log.info("background task %r finished cleanly", name)
+            return                       # returned on purpose — don't respawn
+        except asyncio.CancelledError:
+            raise                        # shutdown, not a crash
+        except Exception as exc:
+            log.error("background task %r crashed: %r — restarting in %ds",
+                      name, exc, delay, exc_info=exc)
+            if engine is not None:
+                try:
+                    engine.emit("", "task_died", "high",
+                                f"secwatch subsystem '{name}' crashed ({type(exc).__name__}: "
+                                f"{str(exc)[:120]}) — auto-restarting in {delay}s. "
+                                f"If this repeats, that subsystem is not doing its job.",
+                                host="secwatch")
+                except Exception:        # never let alerting failure stop the restart
+                    log.exception("could not emit task_died for %r", name)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     conn = db.connect()  # shared writer connection, single event loop
@@ -326,30 +359,37 @@ async def lifespan(app: FastAPI):
     # Core always runs edge detection + web/CVE/LLM/alerting + ban. Host-level
     # collectors run here only in "all" mode; in "core" mode they come from a
     # separate agent via /api/ingest (so the core can be an isolated container).
+    # Every long-lived task runs under _supervised: a crash respawns AND alerts,
+    # so we can never silently lose a subsystem. Pass the FACTORY, not a coroutine.
+    def spawn(name, factory):
+        return asyncio.create_task(_supervised(name, factory, engine), name=name)
+
     tasks = [
-        asyncio.create_task(alert_task(), name="alerts"),
-        asyncio.create_task(maintenance_task(), name="maintenance"),
-        asyncio.create_task(analysis_task(), name="analysis"),
-        asyncio.create_task(cve_task(), name="cve"),
-        asyncio.create_task(catchall_task(engine), name="catchall"),
-        asyncio.create_task(edge_silence_task(engine), name="edge_silence"),
-        asyncio.create_task(healthwatch.HealthWatcher(engine, conn).run(), name="health"),
-        asyncio.create_task(crowd_task(), name="crowd"),
-        asyncio.create_task(cluster_task(), name="cluster"),
-        asyncio.create_task(leaf_forward_task(), name="cluster_leaf"),
-        asyncio.create_task(update_task(), name="update"),
+        spawn("alerts", alert_task),
+        spawn("maintenance", maintenance_task),
+        spawn("analysis", analysis_task),
+        spawn("cve", cve_task),
+        spawn("catchall", lambda: catchall_task(engine)),
+        spawn("edge_silence", lambda: edge_silence_task(engine)),
+        spawn("health", healthwatch.HealthWatcher(engine, conn).run),
+        spawn("crowd", crowd_task),
+        spawn("cluster", cluster_task),
+        spawn("cluster_leaf", leaf_forward_task),
+        spawn("update", update_task),
     ]
+    if config.POSTURE_ENABLED:
+        tasks.append(spawn("posture", posture.PostureWatcher(engine, conn).run))
     if config.HEARTBEAT_URL:  # dead-man's-switch — only if the user configured a monitor
-        tasks.append(asyncio.create_task(heartbeat.Heartbeat().run(), name="heartbeat"))
+        tasks.append(spawn("heartbeat", heartbeat.Heartbeat().run))
     if config.MODE == "all":
         tasks += [
-            asyncio.create_task(authwatch.AuthWatcher(engine, conn).run(), name="auth"),
-            asyncio.create_task(hostwatch.HostWatcher(engine, conn).run(), name="host"),
-            asyncio.create_task(dockerwatch.DockerWatcher(engine, conn).run(), name="docker"),
-            asyncio.create_task(fimwatch.FimWatcher(engine, conn).run(), name="fim"),
-            asyncio.create_task(procwatch.ProcWatcher(engine, conn).run(), name="proc"),
-            asyncio.create_task(auditwatch.AuditWatcher(engine, conn).run(), name="audit"),
-            asyncio.create_task(kernwatch.KernWatcher(engine, conn).run(), name="kernwatch"),
+            spawn("auth", authwatch.AuthWatcher(engine, conn).run),
+            spawn("host", hostwatch.HostWatcher(engine, conn).run),
+            spawn("docker", dockerwatch.DockerWatcher(engine, conn).run),
+            spawn("fim", fimwatch.FimWatcher(engine, conn).run),
+            spawn("proc", procwatch.ProcWatcher(engine, conn).run),
+            spawn("audit", auditwatch.AuditWatcher(engine, conn).run),
+            spawn("kernwatch", kernwatch.KernWatcher(engine, conn).run),
         ]
     else:
         log.info("mode=%s — host collectors expected from a separate agent",
@@ -535,11 +575,12 @@ def _rule_category(rule):
         return "files"
     if r.startswith("cve"):
         return "cve"
-    if r.startswith("health"):
-        return "system"
+    if r.startswith("health") or r == "task_died":
+        return "system"          # secwatch's own subsystems, not the host's
     if (r.startswith(("ssh", "host_", "docker_", "egress", "exec_", "proc",
                       "audit", "persist"))
-            or r in ("sudo", "new_user", "priv_group", "unit_failed")):
+            or r in ("sudo", "new_user", "priv_group", "unit_failed",
+                     "posture_shift", "dropper", "reverse_shell")):
         return "host"
     return "edge"
 
@@ -722,8 +763,17 @@ def vulnerabilities():
             "SELECT cve,image,pkg,installed,fixed,severity,in_kev,title,last_seen "
             "FROM vulnerabilities ORDER BY in_kev DESC, "
             "CASE severity WHEN 'CRITICAL' THEN 0 ELSE 1 END, cve LIMIT 500")]
-        kev = sum(1 for r in rows if r["in_kev"])
-        return {"vulnerabilities": rows, "total": len(rows), "kev": kev}
+        totals = conn.execute(
+            "SELECT COUNT(*) total, COALESCE(SUM(in_kev), 0) kev FROM vulnerabilities"
+        ).fetchone()
+        by_image = [dict(r) for r in conn.execute(
+            "SELECT image, COUNT(*) findings, "
+            "SUM(CASE WHEN severity='CRITICAL' THEN 1 ELSE 0 END) critical, "
+            "COALESCE(SUM(in_kev), 0) kev FROM vulnerabilities GROUP BY image "
+            "ORDER BY kev DESC, critical DESC, findings DESC"
+        )]
+        return {"vulnerabilities": rows, "total": totals["total"],
+                "kev": totals["kev"], "by_image": by_image}
     finally:
         conn.close()
 
@@ -961,7 +1011,8 @@ def overview(hours: int = Query(24, ge=1, le=336)):
     try:
         now = time.time()
         since = now - hours * 3600
-        cats = {k: {"count": 0, "high": 0, "medium": 0, "low": 0, "top": ""}
+        cats = {k: {"count": 0, "high": 0, "medium": 0, "low": 0, "top": "",
+                    "handled": 0, "unhandled": 0, "top_unhandled": ""}
                 for k in ("edge", "host", "files", "cve", "system")}
         top_rule = {}
         for r in conn.execute(
@@ -976,6 +1027,32 @@ def overview(hours: int = Query(24, ge=1, le=336)):
             top_rule[key][r["rule"]] = top_rule[key].get(r["rule"], 0) + r["c"]
         for k, rules in top_rule.items():
             cats[k]["top"] = max(rules, key=rules.get)
+
+        # Severity must mean "this needs YOU", not "a lot happened". A probe that
+        # was detected, banned and blocked is a DEFENCE SUCCESS — painting the tile
+        # red for it trains you to ignore the one time it isn't. So split high
+        # events into handled (source IP is currently banned, or the rule is one
+        # the operator declared routine via alerting.quiet_rules) vs unhandled.
+        unhandled_top = {}
+        for r in conn.execute(
+                "SELECT rule, "
+                "  SUM(CASE WHEN ip IN (SELECT ip FROM bans WHERE expires > ?) "
+                "           THEN 1 ELSE 0 END) handled, "
+                "  COUNT(*) total "
+                "FROM events WHERE ts >= ? AND severity = 'high' GROUP BY rule",
+                (now, since)):
+            cat = cats[_rule_category(r["rule"])]
+            handled = r["handled"]
+            if r["rule"] in config.ALERT_QUIET_RULES:
+                handled = r["total"]           # operator: "this is routine, don't page me"
+            cat["handled"] += handled
+            rest = r["total"] - handled
+            if rest > 0:
+                cat["unhandled"] += rest
+                unhandled_top.setdefault(_rule_category(r["rule"]), {})
+                unhandled_top[_rule_category(r["rule"])][r["rule"]] = rest
+        for k, rules in unhandled_top.items():
+            cats[k]["top_unhandled"] = max(rules, key=rules.get)
         bans_n = conn.execute("SELECT COUNT(*) c FROM bans WHERE expires > ?",
                               (now,)).fetchone()["c"]
         kev = conn.execute(
@@ -1513,4 +1590,3 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
-

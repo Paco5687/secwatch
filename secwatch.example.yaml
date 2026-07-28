@@ -122,6 +122,14 @@ credential_stuffing:
   host: auth.example.com
   path_markers: [/api/v3/flows, /if/flow]
 
+# Optional, narrowly scoped exceptions for legitimate high-frequency endpoints.
+# Matching requests remain in telemetry and still receive probe/custom-rule checks.
+detection:
+  generic_counter_exclusions:
+    - hosts: [telemetry.example.com]
+      path_re: '^/api/live/status($|[?])'
+      rules: [scan, flood]
+
 app_hosts: [app.example.com, app.example.com]
 
 endpoint_rules:

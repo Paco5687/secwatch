@@ -14,3 +14,4 @@ secwatch.yaml
 .secwatch-canary-*
 secwatch.service
 .uv/
+.claude/

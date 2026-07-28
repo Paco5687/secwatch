@@ -28,12 +28,18 @@ def _get(url, timeout=10):
 
 
 def _ping(base, status, msg):
-    """Ping `base`, merging status+msg into the query (Kuma reads them; others
-    harmlessly ignore them). Returns True on 2xx, False on any failure."""
+    """Ping `base`, SETTING status+msg in the query (overriding any already there,
+    so pasting Kuma's full `...?status=up&msg=OK&ping=` URL still lets a degraded
+    ping say status=down instead of being shadowed). Other params (e.g. ping=) are
+    preserved. Returns True on 2xx, False on any failure."""
     if not base:
         return False
-    sep = "&" if "?" in base else "?"
-    url = f"{base}{sep}status={status}&msg={urllib.parse.quote(msg[:100])}"
+    parts = urllib.parse.urlsplit(base)
+    q = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    q["status"], q["msg"] = status, msg[:100]
+    url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                   urllib.parse.urlencode(q, quote_via=urllib.parse.quote),
+                                   parts.fragment))
     try:
         return _get(url)
     except Exception as exc:  # a dead monitor must never take down the loop

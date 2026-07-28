@@ -3,6 +3,29 @@
 Notable changes per release. secwatch is pre-1.0; only the latest release gets
 security fixes. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.13.0]
+
+### Added
+- **Posture correlator.** Individually-trivial host changes (a new account, a new
+  service, a new listener) can together mean "a remote-access platform was
+  installed this week" — but they arrive days apart and each reads as noise. secwatch
+  now correlates them and emits ONE synthesized alert naming the actual entities.
+  Only clusters containing an identity/persistence change fire, so ordinary service
+  and port churn stays quiet.
+- **Background-task supervisor.** A crashed subsystem now restarts (capped
+  exponential backoff) *and* emits a high-severity `task_died` event. Previously a
+  transient fault could kill e.g. `maintenance` permanently, silently stopping ban
+  expiry and edge reconciliation until someone restarted the service.
+
+### Changed
+- **Overview tiles show what needs YOU, not what happened.** High-severity events
+  that were auto-banned/blocked are a defence success; showing them as CRITICAL
+  taught you to ignore the board. Tiles now split handled vs unhandled and escalate
+  only on unhandled — and name the rule that actually drove the state instead of
+  the most frequent one (which could label a CRITICAL tile with a medium rule).
+- Rule bucketing: `posture_shift`/`dropper`/`reverse_shell` were falling through to
+  `edge`; `task_died` is `system` (secwatch's own subsystem, not the host).
+
 ## [0.12.0]
 
 ### Added

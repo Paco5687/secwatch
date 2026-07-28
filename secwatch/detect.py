@@ -72,6 +72,20 @@ def _compile_endpoint_rules():
         compiled.append(rr)
     return compiled
 
+
+def _compile_counter_exclusions():
+    compiled = []
+    for r in config.GENERIC_COUNTER_EXCLUSIONS:
+        rr = dict(r)
+        rr["_re"] = re.compile(r["path_re"])
+        hosts = r.get("hosts", ["*"])
+        rr["_any_host"] = "*" in hosts
+        rr["_hosts"] = {host.lower() for host in hosts}
+        rr["_rules"] = set(r.get("rules", [])) & {"scan", "flood"}
+        if rr["_rules"]:
+            compiled.append(rr)
+    return compiled
+
 # How long one triggered rule keeps an IP "hot" before its windows are relevant again
 IDLE_PRUNE_SECS = 3600
 MAX_TRACKED_IPS = 20000
@@ -93,10 +107,11 @@ def is_private(ip: str) -> bool:
 
 
 class _IpState:
-    __slots__ = ("req", "e4xx", "auth", "last_seen")
+    __slots__ = ("req", "rate_req", "e4xx", "auth", "last_seen")
 
     def __init__(self):
         self.req = deque()
+        self.rate_req = deque()
         self.e4xx = deque()
         self.auth = deque()
         self.last_seen = 0.0
@@ -134,6 +149,7 @@ class Engine:
         self.catchall_pending = set()
         # custom endpoint detection
         self._endpoint_rules = _compile_endpoint_rules()
+        self._counter_exclusions = _compile_counter_exclusions()
         self.ep_win = defaultdict(deque)   # (rule, ip) -> timestamps
         self.ep_enum = defaultdict(dict)   # (rule, ip) -> {id: last_ts}
         self.ban_rules = set(config.BAN_RULES)
@@ -163,9 +179,13 @@ class Engine:
         st = self.ips[ip]
         st.last_seen = now
         st.req.append(now)
-        if 400 <= status < 500:
+        excluded_counters = self._excluded_counters(rec)
+        if "flood" not in excluded_counters:
+            st.rate_req.append(now)
+        if 400 <= status < 500 and "scan" not in excluded_counters:
             st.e4xx.append(now)
         self._trim(st.req, now - max(config.RATE_WINDOW, config.BOT_WINDOW))
+        self._trim(st.rate_req, now - config.RATE_WINDOW)
         self._trim(st.e4xx, now - config.SCAN_WINDOW)
 
         trusted = is_trusted(ip)
@@ -207,13 +227,14 @@ class Engine:
         if trusted:
             return
 
-        if len(st.e4xx) >= config.SCAN_4XX_LIMIT:
+        if ("scan" not in excluded_counters
+                and len(st.e4xx) >= config.SCAN_4XX_LIMIT):
             self._event(now, ip, "scan", "high", rec,
                         f"{len(st.e4xx)} 4xx responses in {config.SCAN_WINDOW}s",
                         count=len(st.e4xx))
 
-        recent = sum(1 for ts in st.req if ts >= now - config.RATE_WINDOW)
-        if recent >= config.RATE_LIMIT:
+        recent = len(st.rate_req)
+        if "flood" not in excluded_counters and recent >= config.RATE_LIMIT:
             self._event(now, ip, "flood", "high", rec,
                         f"{recent} requests in {config.RATE_WINDOW}s", count=recent)
 
@@ -241,6 +262,16 @@ class Engine:
                             f"{config.STUFF_WINDOW}s", count=len(st.auth))
 
         self._check_endpoints(now, ip, rec)
+
+    def _excluded_counters(self, rec):
+        """Generic counters skipped for a narrowly configured host/path pair."""
+        host = rec["host"].split(":", 1)[0].lower()
+        path = rec["path"]
+        excluded = set()
+        for r in self._counter_exclusions:
+            if (r["_any_host"] or host in r["_hosts"]) and r["_re"].search(path):
+                excluded.update(r["_rules"])
+        return excluded
 
     def _check_endpoints(self, now, ip, rec):
         """Custom per-app-endpoint rules (untrusted IPs only — caller-gated)."""

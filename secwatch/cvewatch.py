@@ -34,7 +34,10 @@ def running_images():
         out = subprocess.run(["docker", "ps", "--format", "{{.Image}}"],
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return None
+    if out.returncode != 0:
+        log.warning("docker image inventory failed: %s", (out.stderr or "")[-300:])
+        return None
     return sorted({ln.strip() for ln in out.stdout.splitlines() if ln.strip()})
 
 
@@ -91,7 +94,7 @@ def scan_rootfs():
     (label, vulns) where label identifies the host in the findings table."""
     trivy = trivy_bin()
     if not trivy:
-        return None, []
+        return None, None
     label = "host: " + _host_os()
     cmd = [trivy, "rootfs", "--quiet", "--scanners", "vuln", "--pkg-types", "os",
            "--severity", config.CVE_SEVERITIES, "--format", "json",
@@ -104,10 +107,10 @@ def scan_rootfs():
                               timeout=config.CVE_SCAN_TIMEOUT)
     except subprocess.TimeoutExpired:
         log.warning("trivy rootfs scan timed out")
-        return label, []
+        return label, None
     if proc.returncode != 0:
         log.warning("trivy rootfs scan failed: %s", (proc.stderr or "")[-300:])
-        return label, []
+        return label, None
     return label, _parse_trivy(proc.stdout)
 
 
@@ -157,7 +160,7 @@ def scan_image(image):
                               timeout=config.CVE_SCAN_TIMEOUT)
         if save.returncode != 0:
             log.warning("docker save %s failed: %s", image, save.stderr[-200:])
-            return []
+            return None
         icmd = ["docker", "run", "--rm", "-v", f"{config.TRIVY_CACHE}:/root/.cache/",
                 config.TRIVY_IMAGE, "image", "--quiet",
                 "--severity", config.CVE_SEVERITIES, "--format", "json",
@@ -168,7 +171,7 @@ def scan_image(image):
                               timeout=config.CVE_SCAN_TIMEOUT)
     except subprocess.TimeoutExpired:
         log.warning("trivy scan of %s timed out", image)
-        return []
+        return None
     finally:
         try:
             os.remove(tar)
@@ -197,10 +200,16 @@ def run_scan(conn, engine=None, now=None):
         if host_label:
             targets.append((host_label, host_vulns))
     images = running_images()
-    for image in images:
-        targets.append((image, scan_image(image)))
+    if images is not None:
+        for image in images:
+            targets.append((image, scan_image(image)))
 
     for image, vulns in targets:
+        # None means the target scan failed. Preserve its previous findings;
+        # an empty list is a successful scan with no actionable findings.
+        if vulns is None:
+            continue
+        seen = set()
         for v in vulns:
             if not v["cve"]:
                 continue
@@ -208,12 +217,14 @@ def run_scan(conn, engine=None, now=None):
             in_kev = 1 if v["cve"] in kev else 0
             kev_hits += in_kev
             key = (v["cve"], image, v["pkg"])
+            seen.add(key)
             is_new = key not in existing
             conn.execute(
                 "INSERT INTO vulnerabilities(cve,image,pkg,installed,fixed,severity,"
                 "in_kev,title,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(cve,image,pkg) DO UPDATE SET last_seen=?, in_kev=?, "
-                "fixed=excluded.fixed, severity=excluded.severity",
+                "installed=excluded.installed, fixed=excluded.fixed, "
+                "severity=excluded.severity, title=excluded.title",
                 (v["cve"], image, v["pkg"], v["installed"], v["fixed"], v["severity"],
                  in_kev, v["title"], now, now, now, in_kev))
             if is_new and in_kev and engine is not None:
@@ -224,8 +235,45 @@ def run_scan(conn, engine=None, now=None):
                             f"{v['cve']} ({v['severity']}) in {image} [{v['pkg']} "
                             f"{v['installed']}] is on the CISA KEV list — ACTIVELY "
                             f"EXPLOITED in the wild{fix}", host="cve", now=now)
+
+        # Reconcile only a successfully scanned target. This removes packages or
+        # CVEs that were upgraded away without erasing evidence on scan failure.
+        stale = [
+            (r["cve"], r["image"], r["pkg"])
+            for r in conn.execute(
+                "SELECT cve,image,pkg FROM vulnerabilities WHERE image=?", (image,)
+            )
+            if (r["cve"], r["image"], r["pkg"]) not in seen
+        ]
+        conn.executemany(
+            "DELETE FROM vulnerabilities WHERE cve=? AND image=? AND pkg=?", stale
+        )
+
+    # A successful Docker inventory is authoritative for which images are still
+    # running. Drop findings for containers/images that no longer exist.
+    if images is not None:
+        active_images = set(images)
+        stale_images = [
+            r["image"] for r in conn.execute(
+                "SELECT DISTINCT image FROM vulnerabilities WHERE image NOT LIKE 'host: %'"
+            )
+            if r["image"] not in active_images
+        ]
+        conn.executemany("DELETE FROM vulnerabilities WHERE image=?",
+                         ((image,) for image in stale_images))
+
+    # Likewise, discard an old host label only after the current host scan works.
+    if host_label and host_vulns is not None:
+        conn.execute("DELETE FROM vulnerabilities WHERE image LIKE 'host: %' AND image<>?",
+                     (host_label,))
+    current = conn.execute(
+        "SELECT COUNT(*) findings, COALESCE(SUM(in_kev), 0) kev FROM vulnerabilities"
+    ).fetchone()
+    total, kev_hits = current["findings"], current["kev"]
     conn.commit()
     log.info("cve scan: host=%s, %d images, %d HIGH/CRIT findings, %d KEV (%d new)",
-             bool(host_label), len(images), total, kev_hits, new_kev)
-    return {"images": len(images), "host_scanned": bool(host_label),
+             bool(host_label and host_vulns is not None),
+             len(images) if images is not None else 0, total, kev_hits, new_kev)
+    return {"images": len(images) if images is not None else 0,
+            "host_scanned": bool(host_label and host_vulns is not None),
             "findings": total, "kev": kev_hits, "new_kev": new_kev, "scanned_at": now}

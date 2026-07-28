@@ -318,6 +318,11 @@ BOT_WINDOW, BOT_MIN_REQS = 300, int(_s(None, "thresholds.bot_min_reqs", 30))
 STUFF_WINDOW, STUFF_LIMIT = 300, int(_s(None, "thresholds.stuff_limit", 12))
 SECRET_PROBE_BAN = _bool("SECWATCH_SECRET_PROBE_BAN", "thresholds.secret_probe_ban", True)
 
+# Requests matching these host/path rules do not contribute to the named generic
+# per-IP counters. Use this only for narrow, known high-frequency app endpoints;
+# probe detection and custom endpoint rules still inspect every request.
+GENERIC_COUNTER_EXCLUSIONS = _y("detection.generic_counter_exclusions", []) or []
+
 # ---- custom per-endpoint detection (site-specific) ----------------------
 # Declarative rules matched against the app's real edge paths. Types:
 #   auth_abuse / privileged / rate / enumeration. See secwatch.example.yaml.
@@ -376,7 +381,7 @@ EPHEMERAL_PORT_MIN = 32768
 
 # ---- CVE / vulnerability awareness (generic) ----------------------------
 CVE_SCAN = _bool("SECWATCH_CVE_SCAN", "cve.enabled", True)
-TRIVY_IMAGE = _s("SECWATCH_TRIVY_IMAGE", "cve.trivy_image", "aquasec/trivy:0.58.0")
+TRIVY_IMAGE = _s("SECWATCH_TRIVY_IMAGE", "cve.trivy_image", "aquasec/trivy:0.72.0")
 TRIVY_CACHE = str(BASE_DIR / "data" / "trivy")
 CVE_SCAN_INTERVAL = int(os.environ.get("SECWATCH_CVE_INTERVAL", str(24 * 3600)))
 CVE_SEVERITIES = _s("SECWATCH_CVE_SEVERITIES", "cve.severities", "HIGH,CRITICAL")
@@ -493,6 +498,17 @@ HEALTH_DISK_MIN_PCT = int(_s(None, "maintenance.disk_min_free_pct", 5))
 UPDATE_CHECK = _bool("SECWATCH_UPDATE_CHECK", "maintenance.update_check", True)
 UPDATE_VERSION_URL = _s(None, "maintenance.version_url",
     "https://raw.githubusercontent.com/Paco5687/secwatch/main/secwatch/__init__.py")
+
+# ---- posture correlator (assemble the molecule, not the atoms) ----------
+# Individually-trivial host changes (a new account, a new service, a new listener)
+# can together mean "someone installed a remote-access platform this week". Emit ONE
+# synthesized alert when enough distinct CATEGORIES change inside the window.
+POSTURE_ENABLED = _bool("SECWATCH_POSTURE", "posture.enabled", True)
+POSTURE_WINDOW_DAYS = int(_s(None, "posture.window_days", 7))
+POSTURE_MIN_CATEGORIES = int(_s(None, "posture.min_categories", 2))
+POSTURE_MIN_EVENTS = int(_s(None, "posture.min_events", 3))
+POSTURE_INTERVAL = int(_s(None, "posture.interval", 3600))
+POSTURE_COOLDOWN = int(_s(None, "posture.cooldown", 86400))
 
 # ---- dead-man's-switch (outbound heartbeat to an external monitor) -------
 # Point at an Uptime Kuma "push" monitor, healthchecks.io, or any service that
