@@ -15,7 +15,7 @@ import socket
 import struct
 import time
 
-from . import config, db
+from . import config, db, rdap
 
 log = logging.getLogger("secwatch.proc")
 
@@ -160,6 +160,13 @@ class ProcWatcher:
         self.egress_primed = bool(self.egress_seen)
         while True:
             try:
+                # Pre-resolve owners for any NEW destinations in a worker thread,
+                # so check() — which runs on the event loop and emits — only ever
+                # reads the cache. An RDAP call on the loop would stall detection.
+                if self.egress_primed:
+                    fresh = external_dests(config.EGRESS_ALLOWLIST_NETS) - self.egress_seen
+                    if fresh:
+                        await asyncio.to_thread(rdap.warm, fresh)
                 self.check()
             except Exception:
                 log.exception("procwatch poll failed")
@@ -193,9 +200,15 @@ class ProcWatcher:
             return
         new = dests - self.egress_seen
         for ip in sorted(new):
+            # Identify the far end as specifically as we can. rDNS first (exact
+            # host when it exists), then the RDAP owner (which is populated for
+            # CDN/PaaS space where rDNS is blank — precisely the cases that used
+            # to leave an opaque IP). _rdns was previously called twice per IP,
+            # each with a 1s timeout, on the event loop.
+            who = self._rdns(ip) or rdap.lookup(ip)
             self.engine.emit("", "egress_new", "medium",
                              f"new outbound connection to external host {ip}"
-                             + (f" ({self._rdns(ip)})" if self._rdns(ip) else "")
+                             + (f" ({who})" if who else "")
                              + " — verify this is expected app traffic",
                              host="egress", now=now)
         if new:

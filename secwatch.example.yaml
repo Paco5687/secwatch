@@ -84,6 +84,18 @@ metrics:
   token: ""                 # optional Bearer token for remote scrapers; loopback +
                             # open-LAN dashboards don't need it (see deploy/prometheus-scrape.example.yml)
 
+# Egress enrichment. An alert reading "new outbound connection to 66.33.60.35"
+# is a research project; "…(Vercel, Inc)" is a judgement you can make at a glance.
+# Reverse DNS is blank for most CDN/PaaS addresses — exactly when you want to know
+# who you're talking to — so secwatch asks the regional registry over RDAP. This
+# needs only outbound 443 to a public registry: no inbound path, and no dependency
+# on a DNS server in another network segment (a monitored host reaching INTO another
+# segment is the thing a DMZ boundary exists to prevent). Results are cached by
+# NETBLOCK, so rotating CDN IPs cost one lookup, not one per address.
+egress:
+  rdap_enabled: true
+  rdap_max_per_cycle: 5     # cap per poll so a burst of new destinations can't stall it
+
 # kernwatch — host hang/crash early-warning + self-heal. Watches the kernel log
 # (IOMMU/MCE/lockups/OOM/storage/thermal/pcie/nic) AND resource precursors (disk
 # near-full, RAM exhaustion, stuck-I/O). On a high-severity precursor it captures a
@@ -96,6 +108,19 @@ kernwatch:
   # disk_pct: 92            # root fs %-used that trips a disk_full precursor
   # mem_avail_pct: 5        # available-RAM floor
   # temp_warn: 90           # °C
+  # --- swap-thrash freeze detection ---
+  # A box can freeze hard with NO logs, no OOM kill and no panic: anonymous pages
+  # get paged out over days, then a burst of demand wakes them all at once and the
+  # swap-in storm blocks every task (journald included — hence no evidence).
+  # MemAvailable stays healthy-looking throughout, so PSI is the signal that works.
+  # Note swap %-USED is deliberately not a trigger: a host can idle at 92% swap for
+  # weeks and be fine. Running out of swap HEADROOM is what's dangerous.
+  # A real thrash pins PSI 'full' near 100% for MINUTES. A 10-second window at
+  # 11% is ~1 second of stall — on a zram host that is the compressor working,
+  # not a freeze, and it fires hourly. So trigger on the SUSTAINED figure.
+  # psi_full_avg60: 20.0    # % of the last 60s with EVERY task stalled (the real signal)
+  # psi_full_avg10: 60.0    # severe instantaneous stall, as a secondary trip
+  # swap_free_mb: 256       # alert when free swap drops below this floor
 
 update:
   auto: false               # check the origin on a schedule and update if behind

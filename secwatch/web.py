@@ -21,6 +21,13 @@ from . import (__version__, auth, auditwatch, authwatch, ban, cluster,
 
 log = logging.getLogger("secwatch.web")
 
+# How many CONSECUTIVE crashes before a background task pages a human.
+# 1 would page on every transient; a stuck subsystem trips this fast.
+TASK_ALERT_AFTER = int(os.environ.get("SECWATCH_TASK_ALERT_AFTER", "3"))
+# Ran at least this long before crashing => treat as a transient, not a
+# stuck task, and reset the streak.
+TASK_HEALTHY_SECS = int(os.environ.get("SECWATCH_TASK_HEALTHY_SECS", "600"))
+
 alert_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
 
 # LLM analysis single-flight state
@@ -272,23 +279,29 @@ async def alert_task():
         await asyncio.to_thread(notifiers.dispatch, event)
 
 
-async def maintenance_task():
+async def maintenance_task(conn):
+    """Periodic cleanup. Uses the MAIN LOOP'S connection, not a second one.
+
+    Opening its own connection meant two writers against one SQLite file: the
+    event loop inserts continuously (every detected event, every traffic row),
+    so maintenance regularly failed to win the write lock inside the 10s busy
+    timeout and died with 'database is locked' — 179 times in 13 days, each one
+    a CRITICAL page for something that self-healed on the next cycle. SQLite
+    serialises writes on a single connection, so sharing it removes the race
+    entirely. Safe because both run on the same event-loop thread.
+    """
     while True:
         await asyncio.sleep(300)
         await tailer.rotate_if_needed()
-        conn = db.connect()
-        try:
-            now = time.time()
-            ban.expire_and_sync(conn)
-            conn.execute("DELETE FROM events WHERE ts < ?",
-                         (now - config.EVENT_RETENTION_DAYS * 86400,))
-            conn.execute("DELETE FROM ip_minute WHERE minute < ?",
-                         (int(now // 60) - config.IP_MINUTE_RETENTION_HOURS * 60,))
-            conn.execute("DELETE FROM traffic WHERE minute < ?",
-                         (int(now // 60) - config.EVENT_RETENTION_DAYS * 1440,))
-            conn.commit()
-        finally:
-            conn.close()
+        now = time.time()
+        ban.expire_and_sync(conn)
+        conn.execute("DELETE FROM events WHERE ts < ?",
+                     (now - config.EVENT_RETENTION_DAYS * 86400,))
+        conn.execute("DELETE FROM ip_minute WHERE minute < ?",
+                     (int(now // 60) - config.IP_MINUTE_RETENTION_HOURS * 60,))
+        conn.execute("DELETE FROM traffic WHERE minute < ?",
+                     (int(now // 60) - config.EVENT_RETENTION_DAYS * 1440,))
+        conn.commit()
 
 
 def _watch(task: asyncio.Task):
@@ -309,7 +322,9 @@ async def _supervised(name, factory, engine=None):
     (exponential backoff, capped) and emits a high-severity event that alerts.
     """
     delay = 5
+    consecutive = 0
     while True:
+        started = time.monotonic()
         try:
             await factory()
             log.info("background task %r finished cleanly", name)
@@ -317,14 +332,27 @@ async def _supervised(name, factory, engine=None):
         except asyncio.CancelledError:
             raise                        # shutdown, not a crash
         except Exception as exc:
-            log.error("background task %r crashed: %r — restarting in %ds",
-                      name, exc, delay, exc_info=exc)
-            if engine is not None:
+            # A task that ran healthily for a while before dying is a TRANSIENT,
+            # not a stuck subsystem — reset the streak so recurring blips never
+            # accumulate into a page. Only crash-on-restart loops escalate.
+            if time.monotonic() - started >= TASK_HEALTHY_SECS:
+                consecutive = 0
+                delay = 5
+            consecutive += 1
+            log.error("background task %r crashed (%d in a row): %r — restarting in %ds",
+                      name, consecutive, exc, delay, exc_info=exc)
+            # Only PAGE when a subsystem is genuinely stuck. A single transient
+            # that self-heals on the next cycle is a log line: `maintenance` hit
+            # a SQLite lock 179 times in 13 days, alerted CRITICAL every time,
+            # and did its job correctly throughout. Alerting on self-healing
+            # blips is how you teach someone to ignore the channel.
+            if engine is not None and consecutive >= TASK_ALERT_AFTER:
                 try:
                     engine.emit("", "task_died", "high",
-                                f"secwatch subsystem '{name}' crashed ({type(exc).__name__}: "
-                                f"{str(exc)[:120]}) — auto-restarting in {delay}s. "
-                                f"If this repeats, that subsystem is not doing its job.",
+                                f"secwatch subsystem '{name}' has crashed "
+                                f"{consecutive} times in a row ({type(exc).__name__}: "
+                                f"{str(exc)[:120]}) — it is NOT doing its job. "
+                                f"Retrying every {delay}s.",
                                 host="secwatch")
                 except Exception:        # never let alerting failure stop the restart
                     log.exception("could not emit task_died for %r", name)
@@ -366,7 +394,7 @@ async def lifespan(app: FastAPI):
 
     tasks = [
         spawn("alerts", alert_task),
-        spawn("maintenance", maintenance_task),
+        spawn("maintenance", lambda: maintenance_task(conn)),
         spawn("analysis", analysis_task),
         spawn("cve", cve_task),
         spawn("catchall", lambda: catchall_task(engine)),

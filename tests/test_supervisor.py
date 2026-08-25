@@ -38,7 +38,10 @@ async def _drain(predicate, limit=200):
 
 
 def test_crashed_task_is_restarted_and_alerts(monkeypatch):
+    # threshold 1 so this exercises the alert PAYLOAD; the policy of how many
+    # crashes it takes to page is covered by the transient/stuck tests below.
     _no_backoff(monkeypatch)
+    monkeypatch.setattr(web, "TASK_ALERT_AFTER", 1)
     eng = FakeEngine()
     calls = []
 
@@ -116,3 +119,77 @@ def test_alerting_failure_never_blocks_the_restart(monkeypatch):
 
     asyncio.run(body())
     assert len(calls) >= 2, "a failing notifier must not prevent the respawn"
+
+
+def test_transient_crash_does_not_page(monkeypatch):
+    """The maintenance case: crashes occasionally, self-heals, does its job.
+
+    179 CRITICAL pages in 13 days for a task that was working correctly the
+    whole time. A single blip must not reach a human.
+    """
+    _no_backoff(monkeypatch)
+    monkeypatch.setattr(web, "TASK_ALERT_AFTER", 3)
+    eng = FakeEngine()
+    calls = []
+
+    async def flaky_once():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        await asyncio.Event().wait()
+
+    async def body():
+        task = asyncio.create_task(web._supervised("maintenance", flaky_once, eng))
+        await _drain(lambda: len(calls) >= 2)
+        task.cancel()
+
+    asyncio.run(body())
+    assert len(calls) >= 2, "it must still restart"
+    assert eng.events == [], "one transient crash must not page"
+
+
+def test_stuck_task_still_pages(monkeypatch):
+    """Crash-on-restart loop = the subsystem really is down. Page."""
+    _no_backoff(monkeypatch)
+    monkeypatch.setattr(web, "TASK_ALERT_AFTER", 3)
+    eng = FakeEngine()
+    calls = []
+
+    async def always_broken():
+        calls.append(1)
+        raise RuntimeError("config is wrong")
+
+    async def body():
+        task = asyncio.create_task(web._supervised("cve", always_broken, eng))
+        await _drain(lambda: len(calls) >= 5)
+        task.cancel()
+
+    asyncio.run(body())
+    assert eng.events, "a persistently stuck task must page"
+    assert "times in a row" in eng.events[0]["detail"]
+    assert eng.events[0]["severity"] == "high"
+
+
+def test_healthy_run_resets_the_streak(monkeypatch):
+    """Crash, run fine for a long while, crash again = two transients, not a
+    streak. Without the reset these would accumulate into a false page."""
+    _no_backoff(monkeypatch)
+    monkeypatch.setattr(web, "TASK_ALERT_AFTER", 2)
+    monkeypatch.setattr(web, "TASK_HEALTHY_SECS", 0)   # every run counts as healthy
+    eng = FakeEngine()
+    calls = []
+
+    async def periodically_flaky():
+        calls.append(1)
+        if len(calls) <= 4:
+            raise RuntimeError("database is locked")
+        await asyncio.Event().wait()
+
+    async def body():
+        task = asyncio.create_task(web._supervised("maintenance", periodically_flaky, eng))
+        await _drain(lambda: len(calls) >= 5)
+        task.cancel()
+
+    asyncio.run(body())
+    assert len(calls) >= 5
+    assert eng.events == [], "healthy runs between crashes must reset the streak"

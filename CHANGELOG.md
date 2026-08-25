@@ -3,6 +3,49 @@
 Notable changes per release. secwatch is pre-1.0; only the latest release gets
 security fixes. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.14.0]
+
+Six weeks of running secwatch against a host with a real, unexplained hard-freeze
+problem. Almost everything here came from the monitoring being *wrong* in
+production — either silent when it should have spoken, or loud about nothing.
+
+### Added
+- **Swap-thrash freeze detection (PSI).** A box can freeze hard with no logs, no
+  OOM kill and no panic: pages get evicted over days, then a burst wakes them all
+  and the swap-in storm blocks every task — journald included, which is why such a
+  freeze leaves no evidence. `MemAvailable` reads *healthy* throughout, so the
+  existing memory check was blind to it. kernwatch now watches
+  `/proc/pressure/memory` plus swap headroom, and names the processes holding swap.
+- **RDAP egress enrichment.** `new outbound connection to 66.33.60.35` is a
+  research project; `…(Vercel, Inc)` is a judgement you can make at a glance.
+  Reverse DNS is empty for most CDN/PaaS space — exactly when you want to know who
+  you're talking to. Uses outbound 443 to a public registry only: no inbound path,
+  and no polling a DNS server in another network segment (a monitored host reaching
+  *into* a trusted segment defeats the boundary it sits behind). Cached by netblock,
+  so rotating CDN addresses cost one lookup rather than one per IP.
+
+### Fixed
+- **kernwatch alerts were silently lost for days.** `KernWatcher.run` handed the
+  event loop's sqlite connection to `asyncio.to_thread`, so every `record()` and
+  `engine.emit()` raised "SQLite objects created in a thread can only be used in
+  that same thread" — swallowed by a blanket `except`. Detection worked perfectly
+  and alerted nobody; a real swap-exhaustion condition was reported by an external
+  bot instead. Blocking work now runs off-loop, every DB write stays on it.
+- **The task supervisor paged for self-healing blips.** 179 CRITICAL alerts in 13
+  days for a subsystem that was doing its job correctly the whole time. Root cause
+  was `maintenance_task` opening a second sqlite connection and losing the write
+  race; it now shares the loop's connection. The supervisor also only pages after
+  repeated *consecutive* failures, and a healthy run resets the streak.
+- **Memory-stall alerts fired on ~1 second of stall.** On a zram host, brief `full`
+  pressure is the compressor working, not a freeze. The threshold predated zram and
+  fired 22 times in 22 days — each amplified by the LLM analyst into a confident
+  recommendation to restart production services. Now keys off *sustained* stall.
+
+### Changed
+- Alert thresholds throughout now distinguish **"this needs a human"** from **"a lot
+  happened"**. That distinction, not more detection, was the difference between a
+  monitor its operator trusted and one they'd learned to scroll past.
+
 ## [0.13.0]
 
 ### Added

@@ -124,6 +124,51 @@ def _dstate_count():
     return n
 
 
+def _psi(kind="memory"):
+    """Pressure Stall Information — the metric that actually predicts a thrash
+    freeze. `some` = at least one task stalled; `full` = EVERY task stalled (the
+    box is effectively frozen). Empty dict if the kernel lacks PSI."""
+    out = {}
+    try:
+        for ln in open(f"/proc/pressure/{kind}"):
+            parts = ln.split()
+            scope = parts[0]                      # 'some' | 'full'
+            for p in parts[1:]:
+                k, _, v = p.partition("=")
+                try:
+                    out[f"{scope}_{k}"] = float(v)
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def _swap_top(n=5):
+    """Processes holding the most swap — turns 'swap is full' into 'THIS is why'."""
+    procs = []
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                kb = 0
+                for ln in open(f"/proc/{pid}/status"):
+                    if ln.startswith("VmSwap:"):
+                        kb = int(ln.split()[1])
+                        break
+                if kb < 51200:                    # ignore anything under 50 MB
+                    continue
+                comm = open(f"/proc/{pid}/comm").read().strip()
+                procs.append((kb, comm, pid))
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        return ""
+    procs.sort(reverse=True)
+    return ", ".join(f"{c}[{p}] {kb // 1024}MB" for kb, c, p in procs[:n])
+
+
 def _max_temp():
     hi = 0.0
     try:
@@ -156,6 +201,50 @@ def check_resources():
             findings.append({"category": "mem_pressure", "severity": "high",
                              "trigger": f"only {avail_pct}% RAM available (<= {config.KERNWATCH_MEM_AVAIL_PCT}%)",
                              "rec": "Identify the ballooning process in the snapshot; restart it or add a memory limit."})
+    # --- swap-thrash freeze precursors -----------------------------------
+    # The failure this catches: RAM looks *fine* (MemAvailable high) while the
+    # box dies. Anonymous pages get paged out over days; when a burst of demand
+    # wakes them all at once, the swap-in storm saturates I/O and every task
+    # blocks — including journald and secwatch itself, which is why such a
+    # freeze leaves NO logs, no OOM kill and no panic. `mem_pressure` above is
+    # blind to it (MemAvailable was 82% minutes before a real freeze here).
+    #
+    # Deliberately NOT alerting on "swap % used" alone: a box can sit at 92%
+    # swap indefinitely and be perfectly healthy. What matters is whether the
+    # system is actually STALLING (PSI), or has no swap headroom left at all.
+    # Trigger on a SUSTAINED stall, not an instantaneous one. The first cut used
+    # `full avg10 >= 10`, which is ~1 second of stall in a 10s window — on a zram
+    # box that is the compressor doing its job, not a freeze. It fired 22 times in
+    # 22 days (10.9–15.5%, always back to 0.00 immediately) and the LLM analyst
+    # amplified each blip into "restart uvicorn and VLLM". A real thrash pins
+    # `full` near 100% for MINUTES, which a 60-second average captures and a
+    # 10-second one cannot distinguish from normal zram work.
+    #
+    # Same class of error as the swap %-used threshold: zram changed what the
+    # metric MEANS and the threshold wasn't re-derived for it.
+    psi = _psi("memory")
+    full10 = psi.get("full_avg10", 0.0)
+    full60 = psi.get("full_avg60", 0.0)
+    if full60 >= config.KERNWATCH_PSI_FULL_60 or full10 >= config.KERNWATCH_PSI_FULL_10:
+        findings.append({
+            "category": "mem_stall", "severity": "high",
+            "trigger": (f"sustained memory stall: PSI full avg60={full60:.1f}% "
+                        f"avg10={full10:.1f}% — tasks are blocking on memory"),
+            "rec": ("A swap-thrash freeze may be starting. Top swap holders: "
+                    + (_swap_top() or "n/a")
+                    + ". Consider restarting the largest one, or lower vm.swappiness.")})
+    swap_total = mi.get("SwapTotal", 0)
+    swap_free_mb = mi.get("SwapFree", 0) // 1024
+    if swap_total and swap_free_mb <= config.KERNWATCH_SWAP_FREE_MB:
+        findings.append({
+            "category": "swap_exhausted", "severity": "high",
+            "trigger": (f"only {swap_free_mb}MB swap free of "
+                        f"{swap_total // 1024}MB (<= {config.KERNWATCH_SWAP_FREE_MB}MB)"),
+            "rec": ("No swap headroom — one memory burst can wedge the box with no "
+                    "OOM kill and no logs. Top swap holders: "
+                    + (_swap_top() or "n/a")
+                    + ". Restart the worst offender or add a systemd MemoryMax= to it.")})
+
     try:
         load1 = float(open("/proc/loadavg").read().split()[0])
     except (OSError, ValueError):
@@ -281,8 +370,13 @@ def record(conn, engine, f, action, result, detail, snapshot=None, now=None):
                     f"{act}{f.get('trigger', '')} — {detail}", host="kernel", now=now)
 
 
-def handle(conn, engine, f, now=None):
-    """Decide + apply the action for one finding, and audit it."""
+def prepare(f, now=None):
+    """The BLOCKING half of handle(): snapshot capture + any auto-remediation.
+
+    Touches no database, so it is safe to run in a worker thread. Returns the
+    (action, result, detail, snapshot) tuple that record() then writes ON THE
+    EVENT LOOP — sqlite connections are bound to the thread that created them.
+    """
     now = now or time.time()
     global _last_snapshot
     snap = None
@@ -295,12 +389,16 @@ def handle(conn, engine, f, now=None):
     if fix and config.KERNWATCH_AUTOFIX and fix in config.KERNWATCH_AUTOFIX_ACTIONS \
             and fix in _REMEDIATIONS and not _throttled(fix):
         ok, detail, resolved = _REMEDIATIONS[fix]()
-        record(conn, engine, f, fix, ("resolved" if resolved else "unresolved" if ok else "failed"),
-               detail, snap, now)
-        return
+        return fix, ("resolved" if resolved else "unresolved" if ok else "failed"), detail, snap
     # 3) otherwise: advisory (record the recommended fix) — esp. hardware faults
-    record(conn, engine, f, ("snapshot" if snap else "advisory"),
-           "advisory", f["rec"], snap, now)
+    return ("snapshot" if snap else "advisory"), "advisory", f["rec"], snap
+
+
+def handle(conn, engine, f, now=None):
+    """Decide + apply the action for one finding, and audit it. Synchronous —
+    callers must already be on the thread that owns `conn`."""
+    action, result, detail, snap = prepare(f, now)
+    record(conn, engine, f, action, result, detail, snap, now)
 
 
 def poll(conn, engine, now=None):
@@ -330,8 +428,19 @@ class KernWatcher:
         while True:
             await asyncio.sleep(config.KERNWATCH_INTERVAL)
             try:
-                n = await asyncio.to_thread(poll, self.conn, self.engine)
-                if n:
-                    log.warning("kernwatch: %d hang-precursor finding(s) handled", n)
+                # Scans and snapshots are blocking (subprocess/proc walks) so they
+                # go off the loop — but every DB write stays ON the loop, because
+                # a sqlite connection may only be used from its creating thread.
+                # Handing `self.conn` to a worker thread silently broke every
+                # kernwatch alert for days; see healthwatch.run for the same split.
+                _seen_kernel.clear()
+                findings = await asyncio.to_thread(
+                    lambda: scan_kernel() + check_resources())
+                for f in findings:
+                    action, result, detail, snap = await asyncio.to_thread(prepare, f)
+                    record(self.conn, self.engine, f, action, result, detail, snap)
+                if findings:
+                    log.warning("kernwatch: %d hang-precursor finding(s) handled",
+                                len(findings))
             except Exception as exc:
                 log.error("kernwatch poll: %s", exc)

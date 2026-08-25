@@ -11,6 +11,10 @@ __pycache__/
 # host-specific live config — real values (incl. the password hash) live here
 secwatch.yaml
 *.bak
+# NB the trailing glob: '*.bak' alone does NOT match dated backups like
+# secwatch.yaml.bak-2026-08-25, which is how a host-specific config got
+# staged once. Same gap previously bit the infra repo.
+*.bak*
 .secwatch-canary-*
 secwatch.service
 .uv/

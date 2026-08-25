@@ -258,6 +258,17 @@ KERNWATCH_MEM_AVAIL_PCT = int(_s(None, "kernwatch.mem_avail_pct", 5))  # availab
 KERNWATCH_LOAD_FACTOR = float(_s(None, "kernwatch.load_factor", 6))    # load1 > cores*factor
 KERNWATCH_DSTATE = int(_s(None, "kernwatch.dstate", 10))               # uninterruptible procs
 KERNWATCH_TEMP_WARN = int(_s(None, "kernwatch.temp_warn", 90))         # °C
+# Swap-thrash freeze detection. PSI ("full" = every task stalled on memory) is the
+# signal that actually predicts the hang; MemAvailable stays healthy-looking right
+# up to the freeze. Swap %-used is NOT a trigger — a box can idle at 92% swap for
+# weeks; running OUT of swap headroom is what's dangerous.
+# A real thrash pins `full` near 100% for MINUTES. A 10s window at 11% is ~1
+# second of stall — on zram that is the compressor working, not a freeze, and it
+# fired hourly. Key off the SUSTAINED (60s) figure, with a high instantaneous
+# bar as a secondary trip.
+KERNWATCH_PSI_FULL_60 = float(_s(None, "kernwatch.psi_full_avg60", 20.0))  # sustained stall
+KERNWATCH_PSI_FULL_10 = float(_s(None, "kernwatch.psi_full_avg10", 60.0))  # severe instantaneous
+KERNWATCH_SWAP_FREE_MB = int(_s(None, "kernwatch.swap_free_mb", 256))    # headroom floor
 KERNWATCH_SNAPSHOT_DIR = DB_PATH.parent / "snapshots"
 KERNWATCH_CURSOR = DB_PATH.parent / "kernwatch.cursor"
 
@@ -498,6 +509,14 @@ HEALTH_DISK_MIN_PCT = int(_s(None, "maintenance.disk_min_free_pct", 5))
 UPDATE_CHECK = _bool("SECWATCH_UPDATE_CHECK", "maintenance.update_check", True)
 UPDATE_VERSION_URL = _s(None, "maintenance.version_url",
     "https://raw.githubusercontent.com/Paco5687/secwatch/main/secwatch/__init__.py")
+
+# ---- RDAP egress enrichment --------------------------------------------
+# Turn "new outbound connection to 66.33.60.35" into "... (Vercel, Inc)". rDNS is
+# blank for most CDN/PaaS addresses, which is exactly when you want to know who
+# you're talking to. Uses outbound 443 to a public registry only — no inbound
+# path and no dependency on another network segment.
+RDAP_ENABLED = _bool("SECWATCH_RDAP", "egress.rdap_enabled", True)
+RDAP_MAX_PER_CYCLE = int(_s(None, "egress.rdap_max_per_cycle", 5))
 
 # ---- posture correlator (assemble the molecule, not the atoms) ----------
 # Individually-trivial host changes (a new account, a new service, a new listener)
