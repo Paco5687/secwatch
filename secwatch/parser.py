@@ -6,6 +6,7 @@ parsed:  {ip, host, method, path, status, ua, router}
 Select the source with `log_source.type` in secwatch.yaml (or SECWATCH_LOG_SOURCE):
 traefik (JSON) | nginx (combined) | caddy (JSON) | regex (custom).
 """
+import ipaddress
 import json
 import re
 
@@ -23,6 +24,24 @@ def _rec(ip, host, method, path, status, ua, router=""):
             "path": path or "", "status": status, "ua": ua or "", "router": router}
 
 
+def _canon(ip):
+    """Canonical address text (lowercase, compressed IPv6) so one address is always
+    one key — for counters, the ban list, and the proxy's exact-match rules."""
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return ip
+
+
+def _addr_host(addr):
+    """'1.2.3.4:5678' / '[2001:db8::1]:443' → the address part."""
+    addr = (addr or "").strip()
+    if addr.startswith("["):
+        end = addr.find("]")
+        return addr[1:end] if end > 0 else addr[1:]
+    return addr.rsplit(":", 1)[0] if addr.count(":") == 1 else addr
+
+
 def parse_traefik(line):
     line = line.strip()
     if not line.startswith("{"):
@@ -31,10 +50,23 @@ def parse_traefik(line):
         r = json.loads(line)
     except ValueError:
         return None
-    return _rec(r.get("ClientHost") or r.get("ClientAddr", "").rsplit(":", 1)[0],
-                r.get("RequestHost"), r.get("RequestMethod"), r.get("RequestPath"),
-                r.get("DownstreamStatus"), r.get("request_User-Agent"),
-                r.get("RouterName") or "")
+    peer = _addr_host(r.get("ClientAddr", ""))
+    # ClientHost is the X-Forwarded-For header when Traefik trusted the peer (e.g. a
+    # Cloudflare edge): "<anything the client sent>, <address the proxy saw>". Only
+    # the RIGHTMOST element was written by the trusted proxy; anything to its left
+    # is client-supplied. Using the whole value let scanners dodge bans by sending
+    # their own X-Forwarded-For ("10.0.0.1,45.x.x.x" is not a bannable address);
+    # using the leftmost would let them frame any address. Traefik already strips
+    # the header from peers it doesn't trust, so for those this is just the peer.
+    fwd = (r.get("ClientHost") or "").rsplit(",", 1)[-1].strip()
+    rec = _rec(_canon(fwd or peer),
+               r.get("RequestHost"), r.get("RequestMethod"), r.get("RequestPath"),
+               r.get("DownstreamStatus"), r.get("request_User-Agent"),
+               r.get("RouterName") or "")
+    if rec:
+        rec["peer"] = _canon(peer)                    # TCP peer (a CDN edge, or the visitor)
+        rec["origin_status"] = r.get("OriginStatus")  # 0 = the proxy answered itself
+    return rec
 
 
 # nginx "combined" (default). Host is absent unless you add $host to log_format;

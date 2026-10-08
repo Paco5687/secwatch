@@ -36,9 +36,12 @@ def add(conn, ip, rule="manual", reason="", ttl_hours=None, banned_by="auto"):
         return False, f"{ip} is in a trusted network; refusing to ban"
     if _exempt(ip):
         return False, f"{ip} is a shared proxy edge (Cloudflare); refusing to ban"
-    from . import allowlist
+    from . import allowlist, crawlers
     if allowlist.matches(ip):
         return False, f"{ip} is on the never-ban allowlist; refusing to ban"
+    crawler = crawlers.verified(ip)   # cache only; detection verifies before banning
+    if crawler:
+        return False, f"{ip} is a verified search-engine crawler ({crawler}); refusing to ban"
     now = time.time()
     ttl = (ttl_hours if ttl_hours is not None else config.BAN_TTL_HOURS) * 3600
     conn.execute(
@@ -85,8 +88,29 @@ def expire_and_sync(conn):
     write_file(conn)
 
 
+def enforceable(ips):
+    """The subset of `ips` that may be enforced at the edge. Defense in depth: a ban
+    row can predate an exemption (or arrive by a path that skipped add()), and the
+    edge must never block a shared proxy edge, a trusted network, an allowlisted
+    address or a verified crawler — behind a CDN one such ban can black-hole every
+    site at once."""
+    from . import allowlist, crawlers
+    allow = allowlist.load()
+    keep, dropped = [], []
+    for ip in ips:
+        if (not _valid_ip(ip) or detect.is_trusted(ip) or _exempt(ip)
+                or allowlist.matches(ip, allow) or crawlers.verified(ip)):
+            dropped.append(ip)
+        else:
+            keep.append(ip)
+    if dropped:
+        log.warning("not enforcing %d protected/invalid ban(s): %s",
+                    len(dropped), ", ".join(dropped[:10]))
+    return keep
+
+
 def write_file(conn):
     """Reconcile the edge with the current ban list via the configured actuator
     (traefik / nftables / nginx / none). Name kept for callers."""
-    ips = [b["ip"] for b in active(conn)]
+    ips = enforceable([b["ip"] for b in active(conn)])
     banactuators.sync(ips)

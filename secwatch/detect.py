@@ -14,7 +14,7 @@ import re
 import time
 from collections import defaultdict, deque
 
-from . import config
+from . import config, crawlers
 
 log = logging.getLogger("secwatch.detect")
 
@@ -58,6 +58,9 @@ SCRIPTED_UA_RE = re.compile(
 CRAWLER_UA_RE = re.compile(r"(?i)(bot|spider|crawl|scan(?:ner)?)\b")
 
 TRUSTED = [ipaddress.ip_network(n.strip()) for n in config.TRUSTED_NETS if n.strip()]
+CLOUDFLARE = [ipaddress.ip_network(n) for n in config.CLOUDFLARE_NETS]
+# A router counts as "behind Cloudflare" for this long after its last Cloudflare request.
+CF_ROUTER_MEMORY = 24 * 3600
 
 
 def _compile_endpoint_rules():
@@ -97,6 +100,14 @@ def is_trusted(ip: str) -> bool:
     except ValueError:
         return False
     return any(addr in net for net in TRUSTED)
+
+
+def is_cloudflare(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in CLOUDFLARE)
 
 
 def is_private(ip: str) -> bool:
@@ -147,6 +158,8 @@ class Engine:
         # serves its app shell for everything, so a 200 there is noise.
         self.catchall = {}
         self.catchall_pending = set()
+        # router -> last time it served a request arriving from a Cloudflare edge
+        self.cf_routers = {}
         # custom endpoint detection
         self._endpoint_rules = _compile_endpoint_rules()
         self._counter_exclusions = _compile_counter_exclusions()
@@ -176,13 +189,19 @@ class Engine:
         if 400 <= status < 500:
             b[1] += 1
 
+        peer = rec.get("peer") or ""
+        via_cf = bool(peer) and is_cloudflare(peer)
+        if via_cf and rec.get("router"):
+            self.cf_routers[rec["router"]] = now
+
         st = self.ips[ip]
         st.last_seen = now
         st.req.append(now)
         excluded_counters = self._excluded_counters(rec)
         if "flood" not in excluded_counters:
             st.rate_req.append(now)
-        if 400 <= status < 500 and "scan" not in excluded_counters:
+        if (400 <= status < 500 and "scan" not in excluded_counters
+                and not self._refused_origin_bypass(rec, via_cf, now)):
             st.e4xx.append(now)
         self._trim(st.req, now - max(config.RATE_WINDOW, config.BOT_WINDOW))
         self._trim(st.rate_req, now - config.RATE_WINDOW)
@@ -262,6 +281,20 @@ class Engine:
                             f"{config.STUFF_WINDOW}s", count=len(st.auth))
 
         self._check_endpoints(now, ip, rec)
+
+    def _refused_origin_bypass(self, rec, via_cf, now):
+        """A direct (non-Cloudflare) request that the proxy itself refused with 403,
+        on a router that otherwise receives Cloudflare traffic — i.e. a connection
+        to the origin turned away by a Cloudflare-only allowlist. After a site is
+        switched to proxied, crawlers keep using the old DNS answer for hours
+        (bingbot did), so these refusals must not feed the scan ban: they are
+        already blocked, and counting them bans whoever has stale DNS."""
+        router = rec.get("router") or ""
+        seen_cf = self.cf_routers.get(router)
+        return (rec["status"] == 403 and rec.get("origin_status") == 0
+                and not via_cf and bool(router)
+                and not router.startswith("secwatch-")
+                and seen_cf is not None and seen_cf >= now - CF_ROUTER_MEMORY)
 
     def _excluded_counters(self, rec):
         """Generic counters skipped for a narrowly configured host/path pair."""
@@ -390,7 +423,12 @@ class Engine:
         if (self.ban_cb and config.AUTOBAN and severity == "high"
                 and rule in self.ban_rules and ip and not is_trusted(ip)
                 and (config.AUTOBAN_PRIVATE or not is_private(ip))):
-            self.ban_cb(ip, rule, detail)
+            crawler = crawlers.verified(ip, rec.get("ua"))
+            if crawler:
+                log.info("not banning %s (%s): verified search-engine crawler %s",
+                         ip, rule, crawler)
+            else:
+                self.ban_cb(ip, rule, detail)
 
     def _touch_device(self, now, device):
         """Upsert the fleet roster (last_seen), throttled to ~30s per device."""

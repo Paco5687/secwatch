@@ -3,6 +3,56 @@
 Notable changes per release. secwatch is pre-1.0; only the latest release gets
 security fixes. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.15.0]
+
+Bans that work behind Cloudflare — and a ban list that is safe to enforce there.
+
+### Fixed
+- **Bans never matched visitors coming through Cloudflare.** Traefik's `ClientIP()`
+  sees only the TCP peer, which behind a CDN is always the CDN's edge. On one host,
+  banned addresses had every direct request refused and none of thousands through
+  Cloudflare. The Traefik actuator can now also match the visitor address the CDN
+  reports in a header (`ban.traefik.visitor_header: Cf-Connecting-Ip`). It uses
+  separate routers, so the ClientIP routers are untouched. The pattern is anchored,
+  case-insensitive and backslash-free, and the file is parsed back before it is
+  written. A forged header can only get the forger blocked. Off by default; with it
+  off, the file is byte-identical to before.
+- **Scanners dodged bans by sending their own X-Forwarded-For.** Behind a trusted
+  proxy, Traefik's `ClientHost` is the whole header (`"10.0.0.1,45.x.x.x"`), which is
+  not a bannable address. secwatch now uses the rightmost element, the one the proxy
+  wrote. The leftmost is client-controlled and would let anyone frame an address.
+- **Cloudflare IPv6 could be banned.** The never-ban default listed only Cloudflare's
+  IPv4 ranges, so 2a06:98c0:3600::103 (the address requests from Cloudflare Workers
+  arrive from, shared by every Workers customer) got banned. IPv6 ranges added.
+- **Switching a site to Cloudflare got search engines banned.** Crawlers keep the old
+  DNS answer for hours, connect straight to the origin, and a Cloudflare-only
+  allowlist refuses them with 403. Those refusals fed the "20 4xx in 60s" scan ban.
+  Proxy-generated 403s on direct connections to routers that otherwise receive
+  Cloudflare traffic no longer count toward it.
+
+### Added
+- **Verified search-engine crawlers are never auto-banned.** Reverse DNS must end in
+  the engine's domain (`ban.crawler_domains`; Google, Bing, Apple, Yandex) and resolve
+  back to the same address. The User-Agent is never trusted: scanners routinely
+  rotate through Googlebot/Applebot/bingbot UAs. Lookups happen only when the UA
+  claims a search engine, run with a 2s timeout, and are cached.
+- **Protected addresses are never written to the edge**, even if a ban row for one
+  exists (it predates an exemption, or arrived by another path): shared CDN edges,
+  trusted networks, the never-ban allowlist and verified crawlers.
+
+### Upgrade notes
+- **Nothing changes unless you opt in.** With `ban.traefik.visitor_header` unset, the
+  ban file is byte-identical to 0.14.0. The crawler and Cloudflare-IPv6 protections
+  apply automatically.
+- **Behind Cloudflare you need both** `visitor_header: Cf-Connecting-Ip` and Traefik
+  trusting Cloudflare's forwarded headers (`forwardedHeaders.trustedIPs` with
+  Cloudflare's IPv4 + IPv6 ranges, on every entrypoint Cloudflare reaches). Without
+  the second, secwatch sees only Cloudflare addresses and bans nobody behind it. See
+  README → "Behind Cloudflare".
+- **Limits:** tested on Traefik v2.11; the Traefik ban file uses v2 names that v3
+  renamed. nftables can't block visitors behind a CDN. nginx works if its `real_ip`
+  module reads Cloudflare's header.
+
 ## [0.14.0]
 
 Six weeks of running secwatch against a host with a real, unexplained hard-freeze

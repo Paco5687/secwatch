@@ -56,7 +56,9 @@ mitigation *aid*, not a firewall or a patch manager.
 - **Edge detection + auto-ban** — vuln probes, path scanning, floods, credential
   stuffing, secret-file probes (`.env`/`.git`/…), and declarative per-endpoint
   rules (login brute force, admin abuse, API scraping, IDOR enumeration). Hostile
-  IPs are banned at the proxy (Traefik / nftables / nginx).
+  IPs are banned at the proxy (Traefik / nftables / nginx) — including visitors
+  arriving through Cloudflare (`ban.traefik.visitor_header`). Verified search
+  engines and shared CDN edges are never banned.
 - **Watches every app, not just the edge** — point it at multiple access logs at
   once (your reverse proxy *and* internal apps that don't sit behind it). One
   detection engine, so bans and rules apply across all of them. Add or
@@ -176,6 +178,61 @@ networks, ban actuator, dashboard auth) stay YAML-only by design.
 > doesn't flood your history. secwatch's own runtime state (DB, secrets, snapshots)
 > all lives under `data/`, which is already gitignored — so a clone-and-run never
 > stages your secrets.
+
+### Behind Cloudflare
+
+Traefik's `ClientIP()` sees only the address that opened the connection. Behind
+Cloudflare that is always a Cloudflare server, so out of the box bans never reach
+visitors who come through Cloudflare. Two settings fix it — you need both:
+
+1. **Let Traefik trust Cloudflare's forwarded headers**, so secwatch can tell who
+   the visitor really is. Without this, secwatch sees only Cloudflare addresses,
+   which it never bans, so nobody coming through Cloudflare gets banned. On each
+   entrypoint Cloudflare reaches, list Cloudflare's IPv4 and IPv6 ranges from
+   <https://www.cloudflare.com/ips>:
+
+   ```
+   --entrypoints.websecure.forwardedHeaders.trustedIPs=173.245.48.0/20,...,2400:cb00::/32,...
+   --entrypoints.web.forwardedHeaders.trustedIPs=173.245.48.0/20,...,2400:cb00::/32,...
+   ```
+
+2. **Tell secwatch which header carries the visitor's address:**
+
+   ```yaml
+   ban:
+     traefik:
+       visitor_header: Cf-Connecting-Ip
+   ```
+
+   secwatch then also blocks banned addresses found in that header (two extra
+   routers in `secwatch-bans.yml`; the usual `ClientIP` routers are unchanged). It is
+   safe on sites that aren't behind Cloudflare too: a forged header can only get the
+   forger blocked, never let a banned address through.
+
+Also worth doing: on Cloudflare-proxied routers, accept connections only from
+Cloudflare's ranges (an `ipAllowList` middleware), so nobody can skip Cloudflare by
+connecting to your server directly.
+
+**Never banned, by default:** Cloudflare's own addresses (IPv4 and IPv6 — one of
+them can stand for thousands of visitors, so banning it would block them all), and
+verified search engines (Google, Bing, Apple, Yandex: reverse DNS confirmed by a
+forward lookup; the User-Agent alone is never trusted). Requests that a
+Cloudflare-only allowlist refuses at your origin don't count toward the scan ban
+either, so crawlers with stale DNS after you switch a site to Cloudflare aren't
+banned.
+
+**Limits:**
+- Tested on Traefik v2.11. The Traefik ban file uses v2 names (`ipWhiteList`,
+  `HeadersRegexp`) that Traefik v3 renamed, so it isn't expected to load on v3 yet.
+  This applies to secwatch's Traefik bans in general, not only this feature.
+- The **nftables** actuator can't block visitors behind a CDN: it only sees the
+  CDN's address. The **nginx** actuator works if nginx's `real_ip` module reads the
+  visitor address from Cloudflare (`set_real_ip_from <Cloudflare ranges>;
+  real_ip_header CF-Connecting-IP;`).
+- **Other CDNs:** `visitor_header` takes any header name, but only use one your CDN
+  always overwrites (tested with Cloudflare only). Add your CDN's ranges to
+  `ban.exempt_nets`. That setting replaces the Cloudflare default, so keep
+  Cloudflare's ranges in it if you use both.
 
 ## Alerting
 
@@ -313,7 +370,8 @@ and troubleshooting.
 ## Requirements
 
 Python 3.11+. Optional: Docker (CVE scan + container watch), an OpenAI-compatible
-LLM endpoint (AI analysis), `nft`/`nginx` for those ban actuators.
+LLM endpoint (AI analysis), `nft`/`nginx` for those ban actuators. The Traefik ban
+actuator targets Traefik v2 (tested on v2.11).
 
 ## Security
 

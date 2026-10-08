@@ -373,14 +373,37 @@ NGINX_RELOAD_CMD = _s(None, "ban.nginx.reload_cmd", "nginx -s reload")
 BAN_RULES = set(_list(None, "ban.rules", ["probe", "scan", "flood", "cred_stuff"]))
 BAN_TTL_HOURS = float(os.environ.get("SECWATCH_BAN_TTL_HOURS", "24"))
 BAN_MAX_ACTIVE = 500
-# Never ban these: shared proxy edges (Cloudflare) — a ban would hit every
-# visitor of any CF-proxied domain. Generic default; override in site config.
-BAN_EXEMPT_NETS = _list(None, "ban.exempt_nets", [
+# Cloudflare's published edge ranges (https://www.cloudflare.com/ips), IPv4 + IPv6.
+# Also covers 2a06:98c0::/29, where requests sent from Cloudflare Workers appear
+# to come from — one address shared by every Workers customer.
+CLOUDFLARE_NETS = [
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-])
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+]
+# Never ban these: shared proxy edges (Cloudflare) — a ban would hit every
+# visitor of any CF-proxied domain. Generic default; override in site config.
+BAN_EXEMPT_NETS = _list(None, "ban.exempt_nets", CLOUDFLARE_NETS)
+# Traefik actuator: ALSO deny a banned address when it appears in this request
+# header (e.g. Cf-Connecting-Ip behind Cloudflare). ClientIP() only sees the TCP
+# peer, which behind a CDN is always the CDN's edge, so without this a banned
+# visitor coming through the CDN is never matched. A forged header can only get
+# the forger blocked (their real address is still matched by ClientIP), never
+# let a banned address through. YAML-only; empty = off (ClientIP only).
+BAN_VISITOR_HEADER = _s(None, "ban.traefik.visitor_header", "")
+# Verified search-engine crawlers are never auto-banned. Verification is reverse
+# DNS ending in one of these domains AND forward-confirmed — never the
+# User-Agent, which scanners routinely fake. (googleusercontent.com is cloud
+# CUSTOMER space, not Google's crawlers — never add it.) DuckDuckBot has no
+# reverse DNS: put its published addresses on the never-ban allowlist instead.
+CRAWLER_VERIFY = _bool(None, "ban.verify_crawlers", True)
+CRAWLER_DOMAINS = [d.strip().lower().strip(".") for d in _list(
+    None, "ban.crawler_domains",
+    ["googlebot.com", "google.com", "search.msn.com", "applebot.apple.com",
+     "yandex.ru", "yandex.net", "yandex.com"]) if d.strip()]
 
 # ---- SSH / auth.log (generic) -------------------------------------------
 SSH_BRUTE_WINDOW, SSH_BRUTE_LIMIT = 600, 8

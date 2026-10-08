@@ -63,13 +63,14 @@ def remove(entry):
     return True
 
 
-def matches(ip):
-    """True if ip is covered by any allowlist entry (exact IP or containing CIDR)."""
+def matches(ip, entries=None):
+    """True if ip is covered by any allowlist entry (exact IP or containing CIDR).
+    Pass `entries` (from load()) when checking many addresses at once."""
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    for e in load():
+    for e in (load() if entries is None else entries):
         try:
             if "/" in e:
                 if addr in ipaddress.ip_network(e, strict=False):

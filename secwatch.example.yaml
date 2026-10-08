@@ -142,6 +142,25 @@ ban:
   actuator: traefik
   # nftables: { table: secwatch, set: banned }
   # nginx: { deny_file: /etc/nginx/secwatch-bans.conf, reload_cmd: "nginx -s reload" }
+  # Behind Cloudflare (or another CDN), Traefik's ClientIP() only ever sees the
+  # CDN's edge, so bans never match visitors who come through it. Name the header
+  # the CDN puts the real visitor address in, and secwatch also blocks banned
+  # addresses found there. Safe on direct (non-CDN) hosts too: a forged header can
+  # only get the forger blocked. Leave unset if no site is behind a CDN.
+  # REQUIRES Traefik to trust the CDN's forwarded headers
+  # (--entrypoints.<name>.forwardedHeaders.trustedIPs=<CDN ranges, IPv4 + IPv6> on
+  # every entrypoint the CDN reaches). Otherwise secwatch only ever sees CDN
+  # addresses, which it never bans. Traefik v2 only. See README "Behind Cloudflare".
+  # traefik:
+  #   visitor_header: Cf-Connecting-Ip
+  # Verified search-engine crawlers (reverse DNS + forward-confirmed) are never
+  # auto-banned. Defaults cover Google, Bing, Apple and Yandex.
+  # verify_crawlers: true
+  # crawler_domains: [googlebot.com, google.com, search.msn.com, applebot.apple.com,
+  #                   yandex.ru, yandex.net, yandex.com]
+  # Never-ban networks. Defaults to Cloudflare's published IPv4 + IPv6 ranges;
+  # setting this REPLACES that list, so include them if you override it.
+  # exempt_nets: [...]
 
 credential_stuffing:
   host: auth.example.com
