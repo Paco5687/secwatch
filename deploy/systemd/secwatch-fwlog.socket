@@ -1,0 +1,32 @@
+# Holds secwatch's firewall-log port open while secwatch restarts.
+#
+# Without it, a syslog line that arrives during a restart gets "port
+# unreachable", and pfSense's syslogd then stops sending to secwatch until
+# syslogd itself is restarted. With it, the port stays bound and lines sent
+# mid-restart wait in the kernel buffer. See docs/pfsense.md.
+#
+# Install (user unit; use /etc/systemd/system and drop --user for a system unit):
+#   cp secwatch-fwlog.socket ~/.config/systemd/user/
+#   edit ListenDatagram to match firewall_log.listen in secwatch.yaml
+#   add to secwatch.service:  [Unit] Wants=secwatch-fwlog.socket
+#                                    After=secwatch-fwlog.socket
+#                             [Service] Sockets=secwatch-fwlog.socket
+#   systemctl --user daemon-reload
+#   systemctl --user enable secwatch-fwlog.socket
+#   systemctl --user restart secwatch.service
+#
+# Note: while this socket is active, a log line arriving when secwatch is
+# stopped starts it again. To stop secwatch for good, stop both:
+#   systemctl --user stop secwatch-fwlog.socket secwatch.service
+
+[Unit]
+Description=secwatch firewall-log socket (stays bound while secwatch restarts)
+
+[Socket]
+ListenDatagram=192.168.1.10:5514
+# Bind even if the address isn't up yet (early boot, DHCP).
+FreeBind=true
+Service=secwatch.service
+
+[Install]
+WantedBy=sockets.target

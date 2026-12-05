@@ -73,7 +73,12 @@ function scheduleRefresh() {
   refreshTimer = setInterval(() => {
     const el = document.activeElement;
     const typing = el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA");
-    if (!document.hidden && !typing && !$("dossier").classList.contains("open")) route();
+    if (document.hidden || typing || $("dossier").classList.contains("open")) return;
+    const v = current && VIEWS[current.name];
+    if (v && v.refresh) {
+      v.refresh().then(() => { $("foot").textContent = `updated ${new Date().toLocaleTimeString()} · auto-refresh 30s`; })
+        .catch(() => {});
+    } else route();
   }, 30000);
 }
 
@@ -141,6 +146,19 @@ async function openDossier(ip) {
        <div class="when">${fmtT(e.ts)} · ${esc(e.rule)}${e.count > 1 ? " ×" + e.count : ""}</div>
        <div class="what">${esc(e.path || e.detail || "")}</div>
      </div>`).join("");
+  const fw = info.firewall || {}, geo = fw.geo || {};
+  const where = [geo.city, geo.region && geo.region !== geo.city ? geo.region : "", geo.country]
+    .filter(Boolean).join(", ");
+  const geoLine = (where || geo.org)
+    ? `<div class="drdns">${tmFlag(geo.cc)} ${esc(where || "unknown location")}` +
+      `${geo.org ? ` · ${esc(geo.org)}${geo.asn ? " (AS" + geo.asn + ")" : ""}` : ""}</div>` : "";
+  const fwSec = (fw.blocks_24h || fw.ids_24h)
+    ? `<div class="dsec">Perimeter firewall (24h)</div>
+       <div class="dstats"><span><b>${fmtN(fw.blocks_24h)}</b>blocked</span><span><b>${fmtN(fw.ids_24h)}</b>IDS alerts</span></div>` +
+      ((fw.ports || []).length ? `<div class="tirow">${fw.ports.map(([p, proto, n]) =>
+        `<span class="tmchip">${esc(tmPort(p, proto))} ×${fmtN(n)}</span>`).join("")}</div>` : "") +
+      (fw.sigs || []).map(([s, n]) => `<div class="devent sev-medium"><div class="what">${esc(s)}${n > 1 ? " ×" + n : ""}</div></div>`).join("")
+    : "";
   d.innerHTML =
     `<div class="dhead"><span class="dip">${esc(ip)}</span>` +
     (info.trusted ? `<span class="tag">trusted</span>` : "") +
@@ -148,7 +166,8 @@ async function openDossier(ip) {
     (b ? `<span class="tag" style="background:var(--crit);color:var(--chip-ink)">banned</span>` : "") +
     `<div class="spacer" style="flex:1"></div>${info.trusted ? "" : banBtn}` +
     `<button data-act="close">✕</button></div>` +
-    `<div class="drdns">${esc(info.rdns || "no reverse DNS")}</div>` +
+    `<div class="drdns">${esc(info.rdns || "no reverse DNS")}` +
+    (info.trusted || ip.includes("/") ? "" : ` · ${abuseLink(ip)}`) + `</div>` + geoLine +
     (b ? `<div class="drdns">why: <b>${esc(b.reason || b.rule)}</b> · source: ${esc(info.ban_source || b.banned_by)} · until ${fmtT(b.expires)}</div>` : "") +
     `<div class="dstats">
        <span><b>${fmtN(info.requests)}</b>requests ${info.hours}h</span>
@@ -156,7 +175,7 @@ async function openDossier(ip) {
        <span><b>${(info.events || []).length}</b>events</span>
        <span><b>${info.last_seen ? fmtAgo(info.last_seen) : "–"}</b>last seen</span>
      </div>` +
-    `<div class="dsec">Traffic (24h)</div><svg id="dChart" width="100%" height="70"></svg>` +
+    `<div class="dsec">Traffic (24h)</div><svg id="dChart" width="100%" height="70"></svg>` + fwSec +
     `<div class="dsec">Events</div>` + (evs || `<div class="empty">No events recorded.</div>`);
   drawBars($("dChart"), info.series || [], 24);
   d.querySelectorAll("[data-act]").forEach(btn => btn.addEventListener("click", async () => {
@@ -180,13 +199,206 @@ document.addEventListener("click", e => {
 
 /* ================= views ================= */
 
+/* ---------- threat map (home) ---------- */
+const TM_WIN_KEY = "secwatch-tmwin";
+const TM_KIND = {block: ["Blocked", "k-block"], ids: ["IDS", "k-ids"], edge: ["Edge", "k-edge"]};
+let TM = null, tmData = null, tmTimer = null;
+let tmWin = (() => { try { return localStorage.getItem(TM_WIN_KEY) || "24h"; } catch (e) { return "24h"; } })();
+
+const tmPlace = p => [p.city, p.region && p.region !== p.city ? p.region : "", p.country]
+  .filter(Boolean).join(", ");
+const tmPort = (port, proto) => `${(proto || "").toUpperCase()} ${port}` +
+  (tmService(port) ? ` · ${tmService(port)}` : "");
+const abuseLink = ip => `<a class="extlink" href="https://www.abuseipdb.com/check/${encodeURIComponent(ip)}" ` +
+  `target="_blank" rel="noopener noreferrer">AbuseIPDB ↗</a>`;
+
+function tmInfoHTML(p) {
+  const ports = (p.ports || []).map(([port, proto, n]) =>
+    `<span class="tmchip">${esc(tmPort(port, proto))} ×${fmtN(n)}</span>`).join("");
+  const sigs = (p.sigs || []).map(([s, n]) => `<div class="tisig">${esc(s)}${n > 1 ? " ×" + n : ""}</div>`).join("");
+  const rules = (p.rules || []).map(([r, n]) => `<span class="tmchip">${esc(r)} ×${n}</span>`).join("");
+  return `<div class="tihead"><span class="mono">${esc(p.ip)}</span><button data-tmclose title="close">✕</button></div>
+    <div class="tiplace">${tmFlag(p.cc)} ${esc(tmPlace(p) || "Unknown location")}${p.radius ? ` <span class="muted">(±${p.radius} km)</span>` : ""}</div>
+    <div class="tiorg">${esc(p.org || "unknown provider")}${p.asn ? ` · AS${p.asn}` : ""}</div>
+    <div class="tinums"><span><b class="c-block">${fmtN(p.block)}</b> blocked</span>
+      <span><b class="c-ids">${fmtN(p.ids)}</b> IDS</span><span><b class="c-edge">${fmtN(p.edge)}</b> edge</span>
+      <span class="muted">${fmtAgo(p.last)}</span></div>
+    ${ports ? `<div class="tirow">${ports}</div>` : ""}${rules ? `<div class="tirow">${rules}</div>` : ""}${sigs}
+    <div class="tilinks">${abuseLink(p.ip)}<a class="iplink" data-ip="${esc(p.ip)}">Open dossier</a></div>`;
+}
+
+function tmShowInfo(p) {
+  const box = $("tmInfo");
+  if (!box) return;
+  if (!p) { box.hidden = true; return; }
+  box.innerHTML = tmInfoHTML(p);
+  box.hidden = false;
+  box.querySelector("[data-tmclose]").addEventListener("click", () => {
+    box.hidden = true; if (TM) TM.selected = null;
+  });
+}
+
+function tmFeedStatus(fw, geo) {
+  let feed;
+  if (!fw.enabled) feed = `<span class="dot off"></span>Firewall feed not connected · <span class="muted">set <span class="mono">firewall_log</span> in secwatch.yaml to add pfSense blocks</span>`;
+  else if (fw.error) feed = `<span class="dot err"></span>Firewall feed: ${esc(fw.error)}`;
+  else {
+    // last_rx is this process's; last_event survives a restart
+    const last = Math.max(fw.last_rx || 0, fw.last_event || 0);
+    const silence = fw.silence || {};
+    const stale = !last || Date.now() / 1000 - last > 1800 || silence.alert;
+    feed = `<span class="dot ${stale ? "warn" : "on"}"></span>Firewall feed udp ${esc(fw.listen)} · ` +
+      (last ? `last log ${fmtAgo(last)}` : "nothing received yet") +
+      (silence.alert ? ` · <span class="c-ids">no blocks for ${fmtN(Math.floor(silence.silent_secs / 60))} min` +
+        ` (usually ~${esc(String(silence.rate_per_min))}/min): restart syslogd on the firewall</span>` : "") +
+      (fw.rejected_sender ? ` · <span class="c-ids">${fmtN(fw.rejected_sender)} from unknown senders ignored</span>` : "") +
+      (fw.dropped ? ` · <span class="c-ids">${fmtN(fw.dropped)} dropped (rate limit)</span>` : "");
+  }
+  let g;
+  const city = geo.city || {};
+  if (city.error) g = `GeoIP: <span class="c-ids">${esc(city.error)}</span>` +
+    (geo.auto_update ? " · DB-IP Lite downloads automatically a minute after start" : "");
+  else {
+    const built = city.built ? new Date(city.built * 1000).toISOString().slice(0, 7) : "";
+    g = geo.attribution === "dbip"
+      ? `<a class="extlink" href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> ${esc(built)}`
+      : geo.attribution === "maxmind"
+        ? `Includes GeoLite2 data created by MaxMind, available from <a class="extlink" href="https://www.maxmind.com" target="_blank" rel="noopener noreferrer">maxmind.com</a>`
+        : `GeoIP: ${esc(city.type || "")} ${esc(built)}`;
+  }
+  return `<span>${feed}</span><span>${g}</span>`;
+}
+
+function tmBars(rows, label, val, sub) {
+  if (!rows.length) return "";
+  const max = Math.max(1, ...rows.map(val));
+  return rows.map(r => `<div class="barrow"><span class="bl">${label(r)}</span>
+      <span class="bt"><i style="width:${Math.max(3, val(r) / max * 100).toFixed(1)}%"></i></span>
+      <span class="bn">${fmtN(val(r))}</span>${sub ? `<span class="bs">${sub(r)}</span>` : ""}</div>`).join("");
+}
+
+function tmRender(d) {
+  tmData = d;
+  const t = d.totals || {}, th = d.threat || {level: "low", reasons: []};
+  const onMap = (d.ips || []).filter(p => p.lat != null).length;
+  $("tmStats").innerHTML =
+    `<div><b class="c-block">${fmtN(onMap)}</b> sources on the map</div>` +
+    `<div><b class="c-block">${fmtN((t.blocks_1h || 0) + (t.ids_1h || 0) + (t.edge_1h || 0))}</b> hits · 1h</div>` +
+    `<div><b class="c-block">${fmtN((t.blocks_24h || 0) + (t.ids_24h || 0) + (t.edge_24h || 0))}</b> hits · 24h</div>`;
+  $("tmThreat").innerHTML = `<div class="tlabel">Inbound threat</div>` +
+    `<div class="tlevel lvl-${esc(th.level)}">◆ ${esc(th.level.toUpperCase())}</div>` +
+    `<div class="treason">${esc((th.reasons || [])[0] || "")}</div>`;
+  $("tmThreat").title = (th.reasons || []).join("\n");
+  const empty = $("tmEmpty");
+  const geoMissing = ((d.geo || {}).city || {}).error;
+  if (!(d.ips || []).length) {
+    empty.hidden = false;
+    empty.innerHTML = d.window === "live"
+      ? "Nothing in the last 15 minutes. Try <b>1 hour</b> or <b>24 hours</b>."
+      : `No attacks recorded in this window.${(d.firewall || {}).enabled ? "" : "<br>Connect pfSense to see every connection your firewall blocks."}`;
+  } else if (geoMissing) {
+    empty.hidden = false;
+    empty.innerHTML = `${fmtN(d.ip_count)} attacking sources, but no GeoIP database yet — they can't be placed on the map.`;
+  } else empty.hidden = true;
+  $("tmClock").hidden = d.window !== "live" || !(d.replay || []).length;
+  $("tmFoot").innerHTML = tmFeedStatus(d.firewall || {}, d.geo || {});
+
+  const fwOn = (d.firewall || {}).enabled;
+  const kpi = (label, val, sub, cls) =>
+    `<div class="card kpi"><div class="kl">${label}</div>` +
+    `<div class="kv ${cls}">${val.toLocaleString()}</div><div class="ks">${sub}</div></div>`;
+  $("tmKpis").innerHTML =
+    (fwOn ? kpi("Blocked · 1h", t.blocks_1h || 0, "inbound connections dropped by the firewall", "c-block") : "") +
+    kpi("Attacker IPs · 1h", t.ips_1h || 0, "distinct sources", "c-warn") +
+    (fwOn ? kpi("Blocked · 24h", t.blocks_24h || 0, t.blocks_hourly_avg == null
+      ? "on the WAN · still learning the usual rate"
+      : `on the WAN · ~${fmtN(Math.round(t.blocks_hourly_avg))}/h usual`, "c-block") : "") +
+    (fwOn ? kpi("IDS alerts · 24h", t.ids_24h || 0, "Snort / Suricata, from the internet", "c-ids") : "") +
+    kpi("Edge detections · 24h", t.edge_24h || 0, "probes · scans · floods at the proxy", "c-edge");
+
+  const countries = (d.countries || []).slice(0, 10);
+  $("tmCountries").innerHTML = tmBars(countries,
+    c => `${tmFlag(c.cc)} ${esc(c.country)}`, c => c.hits, c => `${c.ips} IP${c.ips === 1 ? "" : "s"}`) ||
+    `<div class="empty">No sources in this window.</div>`;
+  $("tmPorts").innerHTML = tmBars((d.ports || []).slice(0, 10),
+    p => `<span class="mono">${esc(p.port)}</span> <span class="muted">${esc((p.proto || "").toUpperCase())}${tmService(p.port) ? " · " + esc(tmService(p.port)) : ""}</span>`,
+    p => p.hits) ||
+    `<div class="empty">${fwOn ? "No blocked ports in this window." : "Targeted ports come from the firewall feed."}</div>`;
+  $("tmFeed").innerHTML = (d.feed || []).slice(0, 14).map(e => {
+    const [word, cls] = TM_KIND[e.kind] || ["?", ""];
+    const what = e.kind === "edge" ? esc(e.rule)
+      : e.kind === "ids" ? esc(e.sig || "IDS alert")
+      : e.dport != null ? esc(tmPort(e.dport, e.proto)) : esc((e.proto || "").toUpperCase());
+    return `<div class="feedrow"><span class="ft">${new Date(e.ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}</span>
+      <span class="kchip ${cls}">${word}</span><span class="fw" title="${what}">${what}${e.count > 1 ? ` ×${e.count}` : ""}</span>
+      <span class="fc">${tmFlag(e.cc)} ${ipLink(e.ip)}</span></div>`;
+  }).join("") || `<div class="empty">Quiet.</div>`;
+
+  const rows = (d.ips || []).slice(0, 50).map(p => `<tr>
+      <td>${ipLink(p.ip)}</td><td>${tmFlag(p.cc)} ${esc([p.city, p.country].filter(Boolean).join(", ") || "–")}</td>
+      <td class="org" title="${esc(p.org || "")}">${esc(p.org || "–")}</td>
+      <td class="num c-block">${p.block ? fmtN(p.block) : "–"}</td><td class="num c-ids">${p.ids ? fmtN(p.ids) : "–"}</td>
+      <td class="num c-edge">${p.edge ? fmtN(p.edge) : "–"}</td><td class="n">${fmtAgo(p.last)}</td>
+      <td>${abuseLink(p.ip)}</td></tr>`).join("");
+  $("tmTop").innerHTML = rows
+    ? `<table><thead><tr><th>IP</th><th>Location</th><th>Provider</th><th>Blocked</th><th>IDS</th><th>Edge</th><th>Last</th><th>Check</th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<div class="empty">No attacking sources in this window.</div>`;
+
+  if (TM) {
+    TM.setData(d);
+    if (TM.selected) tmShowInfo(TM.selected);
+  }
+}
+
+async function tmLoad() {
+  try { tmRender(await jget(`api/threatmap?window=${tmWin}`)); }
+  catch (e) { if ($("tmEmpty")) { $("tmEmpty").hidden = false; $("tmEmpty").textContent = `Threat map unavailable (${e.message || e}).`; } }
+}
+
+function tmMount() {
+  if (TM) TM.destroy();
+  TM = new ThreatMap($("tmMap"), {
+    onSelect: p => tmShowInfo(p),
+    onReplay: f => {
+      const c = $("tmClock");
+      if (!c || !tmData || c.hidden) return;
+      const span = tmData.span || 900, at = tmData.now - span + f * span;
+      const txt = `▶ replaying the last 15 min · ${new Date(at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"})}`;
+      if (c.textContent !== txt) c.textContent = txt;
+    },
+  });
+  document.querySelectorAll("#tmWin button").forEach(b => {
+    b.classList.toggle("on", b.dataset.w === tmWin);
+    b.addEventListener("click", () => {
+      tmWin = b.dataset.w;
+      try { localStorage.setItem(TM_WIN_KEY, tmWin); } catch (e) {}
+      document.querySelectorAll("#tmWin button").forEach(x => x.classList.toggle("on", x === b));
+      $("tmCountriesHead").textContent = `Countries · ${tmWin === "live" ? "15 min" : tmWin}`;
+      tmShowInfo(null); if (TM) TM.selected = null;
+      tmLoad();
+    });
+  });
+  $("tmFull").addEventListener("click", () => {
+    const st = $("tmStage");
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
+  });
+  if (!tmTimer) tmTimer = setInterval(() => {
+    // live mode keeps its replay fresh between the page's 30s refreshes
+    if (current && current.name === "overview" && tmWin === "live" && !document.hidden) tmLoad();
+  }, 15000);
+}
+
 /* ---------- overview ---------- */
 const CAT_META = {
   edge:   {label: "EDGE",   sub: "proxy & app traffic", go: () => nav("events", {cat: "edge"})},
   host:   {label: "HOST",   sub: "ssh · processes · docker", go: () => nav("host")},
   files:  {label: "FILES",  sub: "webshells · canaries", go: () => nav("host", {cat: "files"})},
   cve:    {label: "CVE",    sub: "image vulnerabilities", go: () => nav("vulns")},
-  system: {label: "SYSTEM", sub: "self-checks", go: () => nav("system")},
+  // With events (kernel or self-check), open them; when a self-check is failing,
+  // or there is nothing to list, the System page is the place to look.
+  system: {label: "SYSTEM", sub: "self-checks · kernel",
+           go: c => (c && c.count && !c.state) ? nav("events", {cat: "system"}) : nav("system")},
 };
 // Severity means "this needs YOU", not "a lot happened". High-severity events that
 // were auto-banned/blocked are a defence SUCCESS — showing CRITICAL for them is how
@@ -212,69 +424,110 @@ function catSub(c) {
                       (c.top ? ` · ${c.top}` : "");
   return "no events";
 }
+
+function renderStatus(ov, sum, hours) {
+  if (sum.auth) $("logoutForm").style.display = "block";
+  const high = (sum.severities || {}).high || 0;
+  const badge = $("navHigh");
+  badge.style.display = high ? "" : "none"; badge.textContent = high;
+
+  const t = ov.threat || {};
+  const lamp = `<span class="statuslamp lamp-${esc(t.level || "low")}"><i></i>${esc((t.level || "low").toUpperCase())}</span>`;
+  const facts = {};
+  const cats = Object.entries(CAT_META).map(([key, meta]) => {
+    const c = facts[key] = Object.assign({}, (ov.categories || {})[key]);
+    // server sends facts; presentation overrides for the two special cards
+    if (key === "cve" && ov.kev) {
+      c.state = ["KEV RISK", "st-critical", "on-crit"];
+      c.sub = `${ov.kev} actively exploited — patch first`;
+    }
+    if (key === "system" && ov.health_ok === false) {
+      c.state = ["DEGRADED", "st-alert", "on-serious"];
+      c.sub = "self-check failing — see System";
+    }
+    const [word, cls, seg] = catState(c);
+    const total = c.count || 0;
+    const lit = c.state ? 8
+      : total ? Math.min(8, Math.ceil(Math.log2(total + 1)) + (c.unhandled ? 4 : c.medium ? 2 : 0))
+      : 1;   // healthy heartbeat: one lit segment
+    const segClass = total || c.state ? seg : "on-good";
+    const segs = Array.from({length: 8}, (_, i) =>
+      `<i class="${i < lit ? segClass : ""}"></i>`).join("");
+    const sub = c.sub || (total || c.state ? catSub(c) : meta.sub);
+    return `<div class="card catcard" data-cat="${key}">
+      <div class="catname">${meta.label}</div>
+      <div class="catstate ${cls}">${word}</div>
+      <div class="catsub">${esc(sub)}</div>
+      <div class="catbar">${segs}</div></div>`;
+  }).join("");
+
+  const recent = (ov.recent || []).map(e =>
+    `<div class="row"><span>${chip(e.severity)} <span class="mono">${esc(e.rule)}</span> ${ipLink(e.ip)}</span>` +
+    `<span class="n">${fmtAgo(e.ts)}</span></div>`).join("");
+
+  $("ovStatus").innerHTML =
+    `<div class="card" id="threatBanner">${lamp}
+       <div class="headline">${esc(t.headline || "No anomalies requiring attention.")}</div>
+       <div class="quick">
+         <span><b>${fmtN(sum.requests)}</b>requests</span>
+         <span><b>${fmtN(sum.unique_ips)}</b>unique IPs</span>
+         <span><b>${fmtN(Object.values(sum.severities || {}).reduce((a, b) => a + b, 0))}</b>events</span>
+         <span><b>${ov.bans ?? 0}</b>bans active</span>
+       </div></div>` +
+    `<div class="catgrid">${cats}</div>` +
+    `<div class="grid2">
+       <div class="card"><h2>Traffic · ${sum.bucket_minutes}-min buckets</h2>
+         <svg id="ovChart" width="100%" height="190"></svg></div>
+       <div class="card"><h2>Recent activity</h2>
+         <div class="list">${recent || `<div class="empty">Quiet out there.</div>`}</div></div>
+     </div>`;
+  drawBars($("ovChart"), sum.series || [], hours);
+  document.querySelectorAll(".catcard").forEach(el =>
+    el.addEventListener("click", () => CAT_META[el.dataset.cat].go(facts[el.dataset.cat])));
+}
+
+async function loadStatus() {
+  const hours = hoursSel();
+  const [ov, sum] = await Promise.all([
+    jget(`api/overview?hours=${hours}`), jget(`api/summary?hours=${hours}`)]);
+  renderStatus(ov, sum, hours);
+}
+
 VIEWS.overview = {
   title: "Overview",
   async render() {
-    const hours = hoursSel();
-    const [ov, sum] = await Promise.all([
-      jget(`api/overview?hours=${hours}`), jget(`api/summary?hours=${hours}`)]);
-    if (sum.auth) $("logoutForm").style.display = "block";
-    const high = (sum.severities || {}).high || 0;
-    const badge = $("navHigh");
-    badge.style.display = high ? "" : "none"; badge.textContent = high;
-
-    const t = ov.threat || {};
-    const lamp = `<span class="statuslamp lamp-${esc(t.level || "low")}"><i></i>${esc((t.level || "low").toUpperCase())}</span>`;
-    const cats = Object.entries(CAT_META).map(([key, meta]) => {
-      const c = Object.assign({}, (ov.categories || {})[key]);
-      // server sends facts; presentation overrides for the two special cards
-      if (key === "cve" && ov.kev) {
-        c.state = ["KEV RISK", "st-critical", "on-crit"];
-        c.sub = `${ov.kev} actively exploited — patch first`;
-      }
-      if (key === "system" && ov.health_ok === false) {
-        c.state = ["DEGRADED", "st-alert", "on-serious"];
-        c.sub = "self-check failing — see System";
-      }
-      const [word, cls, seg] = catState(c);
-      const total = c.count || 0;
-      const lit = c.state ? 8
-        : total ? Math.min(8, Math.ceil(Math.log2(total + 1)) + (c.unhandled ? 4 : c.medium ? 2 : 0))
-        : 1;   // healthy heartbeat: one lit segment
-      const segClass = total || c.state ? seg : "on-good";
-      const segs = Array.from({length: 8}, (_, i) =>
-        `<i class="${i < lit ? segClass : ""}"></i>`).join("");
-      const sub = c.sub || (total || c.state ? catSub(c) : meta.sub);
-      return `<div class="card catcard" data-cat="${key}">
-        <div class="catname">${meta.label}</div>
-        <div class="catstate ${cls}">${word}</div>
-        <div class="catsub">${esc(sub)}</div>
-        <div class="catbar">${segs}</div></div>`;
-    }).join("");
-
-    const recent = (ov.recent || []).map(e =>
-      `<div class="row"><span>${chip(e.severity)} <span class="mono">${esc(e.rule)}</span> ${ipLink(e.ip)}</span>` +
-      `<span class="n">${fmtAgo(e.ts)}</span></div>`).join("");
-
     $("view").innerHTML =
-      `<div class="card" id="threatBanner">${lamp}
-         <div class="headline">${esc(t.headline || "No anomalies requiring attention.")}</div>
-         <div class="quick">
-           <span><b>${fmtN(sum.requests)}</b>requests</span>
-           <span><b>${fmtN(sum.unique_ips)}</b>unique IPs</span>
-           <span><b>${fmtN(Object.values(sum.severities || {}).reduce((a, b) => a + b, 0))}</b>events</span>
-           <span><b>${ov.bans ?? 0}</b>bans active</span>
-         </div></div>` +
-      `<div class="catgrid">${cats}</div>` +
-      `<div class="grid2">
-         <div class="card"><h2>Traffic · ${sum.bucket_minutes}-min buckets</h2>
-           <svg id="ovChart" width="100%" height="190"></svg></div>
-         <div class="card"><h2>Recent activity</h2>
-           <div class="list">${recent || `<div class="empty">Quiet out there.</div>`}</div></div>
-       </div>`;
-    drawBars($("ovChart"), sum.series || [], hours);
-    document.querySelectorAll(".catcard").forEach(el =>
-      el.addEventListener("click", () => CAT_META[el.dataset.cat].go()));
+      `<section class="card tmcard">
+         <div class="cardhead"><h2>◎ Attacks on the house</h2><div class="spacer"></div>
+           <div class="seg" id="tmWin"><button data-w="live">Live</button><button data-w="1h">1 hour</button><button data-w="24h">24 hours</button></div>
+           <button id="tmFull" title="Fullscreen"><svg class="ico" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 4V1h3M8 1h3v3M11 8v3H8M4 11H1V8"/></svg>Fullscreen</button></div>
+         <div class="tmstage" id="tmStage">
+           <div id="tmMap"></div>
+           <div class="tmov tl" id="tmStats"></div>
+           <div class="tmov tr" id="tmThreat"></div>
+           <div class="tmov bl" id="tmLegend">
+             <span><i class="lg k-home"></i>Home</span><span><i class="lg k-block"></i>Blocked by firewall</span>
+             <span><i class="lg k-ids"></i>IDS alert</span><span><i class="lg k-edge"></i>Edge detection</span></div>
+           <div class="tmov br" id="tmInfo" hidden></div>
+           <div class="tmov bc" id="tmClock" hidden></div>
+           <div class="tmov mid" id="tmEmpty" hidden></div>
+         </div>
+         <div class="tmfoot" id="tmFoot"></div>
+       </section>
+       <div class="kpis" id="tmKpis"></div>
+       <div class="tmdetail">
+         <div class="card"><h2 id="tmCountriesHead">Countries · ${tmWin === "live" ? "15 min" : tmWin}</h2><div id="tmCountries"></div></div>
+         <div class="card"><h2>Targeted ports</h2><div id="tmPorts"></div></div>
+         <div class="card"><h2>Live feed</h2><div id="tmFeed" class="feed"></div></div>
+       </div>
+       <div class="card" style="margin-bottom:18px"><h2>Most active sources</h2><div class="tablewrap" id="tmTop"></div></div>
+       <h3 class="sechead">Security status</h3>
+       <div id="ovStatus"><div class="empty">Loading…</div></div>`;
+    tmMount();
+    await Promise.all([tmLoad(), loadStatus()]);
+  },
+  async refresh() {   // in place: keeps the map (and its animation) alive
+    await Promise.all([tmLoad(), loadStatus()]);
   },
 };
 

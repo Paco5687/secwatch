@@ -113,6 +113,28 @@ CREATE TABLE IF NOT EXISTS remediations(
   snapshot TEXT                -- path to a forensic snapshot file, if captured
 );
 CREATE INDEX IF NOT EXISTS idx_remediations_ts ON remediations(ts);
+
+-- perimeter firewall / IDS feed (fwlog.py): WAN blocks + Snort/Suricata alerts.
+-- Observation only — already blocked upstream; never feeds bans or alerts.
+-- Repeats between flushes are coalesced into one row with a count.
+CREATE TABLE IF NOT EXISTS fw_events(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL,
+  kind TEXT NOT NULL,          -- block | ids
+  src TEXT NOT NULL,
+  dst TEXT,
+  sport INTEGER,
+  dport INTEGER,
+  proto TEXT,
+  iface TEXT,
+  sig TEXT,                    -- IDS signature (+ classification)
+  sid TEXT,                    -- gid:sid
+  priority INTEGER,            -- IDS priority (1 = most severe)
+  sensor TEXT,                 -- syslog hostname of the firewall
+  count INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_fw_events_ts ON fw_events(ts);
+CREATE INDEX IF NOT EXISTS idx_fw_events_src ON fw_events(src);
 """
 
 

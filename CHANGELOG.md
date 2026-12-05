@@ -3,6 +3,68 @@
 Notable changes per release. secwatch is pre-1.0; only the latest release gets
 security fixes. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+## [0.16.0]
+
+A live threat map on the home page, and a feed from your perimeter firewall.
+
+### Added
+- **Threat map home page.** Every attack is drawn as an arc from the attacker's
+  location to yours. Choose Live (the last 15 minutes replayed in a minute), the
+  last hour, or the last 24 hours. Alongside the map: top countries, most-targeted
+  ports, a live feed, and the most active sources with location, provider and an
+  AbuseIPDB link. Click a point for details. Fullscreen works, and so do all three
+  themes. The previous status board (threat banner, category cards, traffic)
+  moves below the map. New read-only endpoint: `GET /api/threatmap?window=live|1h|24h`.
+- **Perimeter firewall feed (`firewall_log`).** A UDP syslog receiver for
+  pfSense/OPNsense `filterlog` WAN blocks and Snort/Suricata alerts, stored in a
+  new `fw_events` table (7-day retention, repeats coalesced). It is observation
+  only: it never bans, alerts or feeds detection, because syslog is spoofable. It
+  refuses to start without `allowed_senders`, binds to loopback unless told
+  otherwise, and rate-limits. Setup: `docs/pfsense.md`.
+- **Offline IP geolocation (`geoip`).** A small built-in MaxMind DB reader, so no
+  new dependency. It downloads DB-IP Lite (CC BY 4.0, no account) monthly, or reads
+  your own GeoLite2 files, which it never overwrites. The IP dossier now shows
+  location, provider, firewall blocks, targeted ports and IDS signatures.
+- **Fixed-rule inbound threat level** (LOW/MEDIUM/HIGH) with its reasons. Surge
+  rules count distinct blocked addresses, not packets, so one chatty host (a port
+  scanner, or a VPN relay retrying after a state reset) can't fake a wave. They
+  compare against the host's own usual number and stay off until there are 3
+  hours of history. IDS alerts follow the sensor's own priority: 1 is HIGH, 2 is
+  MEDIUM, and 3 or lower is drawn on the map without raising the level, so routine
+  protocol noise from a scanner doesn't hold the house at MEDIUM.
+- **The firewall feed survives secwatch restarts.** pfSense's syslogd stops
+  sending to a server that answered "port unreachable", which a restart could
+  cause. A systemd socket unit can now hold the port (`deploy/systemd/
+  secwatch-fwlog.socket`), and secwatch adopts it, so the port never closes and
+  lines sent mid-restart are buffered.
+- **Warning when the firewall feed goes silent** (`health_fwlog_silent`): raised
+  when blocks stop for `firewall_log.silence_alert_minutes` (default 10), scaled
+  to the feed's usual rate. The map footer shows it too.
+- Your own addresses never appear on the map: trusted nets, the allowlist,
+  `threat_map.hide_nets`, Cloudflare's edges and your WAN address are hidden.
+- **Demo mode shows the threat map.** `python -m secwatch.demo` now seeds 24 hours
+  of synthetic firewall blocks and IDS alerts with built-in locations, so the map
+  draws offline: no GeoIP download, no firewall and no UDP port.
+
+### Fixed
+- **Full swap was reported on every poll.** `swap_exhausted` fired thousands of
+  times a month at high severity on a host whose swap sat full and idle. It now
+  reports once per episode and re-arms only after free swap recovers past twice the
+  floor. Severity follows the swap-in rate (`kernwatch.swapin_mb_s`, default 1.0):
+  idle parked pages are medium with no snapshot, pages being read back are high.
+- **The swap advice was backwards.** It suggested `MemoryMax=`, which makes the
+  kernel swap a unit out to hold the cap. It now names `MemorySwapMax=`, or
+  restarting the largest holder, and warns that `MemoryMax=`/`MemoryHigh=` push
+  into swap.
+- **Kernel alerts showed up under EDGE.** `kern_*` rules now count under SYSTEM,
+  and the SYSTEM card opens its events.
+- **A dashboard fix could be hidden by the browser cache** until the next version
+  bump. Static asset URLs now carry a hash of the files as well as the version.
+- The Fullscreen button's icon is an inline SVG, so it no longer shows as an empty
+  box on systems without the symbol font.
+
 ## [0.15.0]
 
 Bans that work behind Cloudflare — and a ban list that is safe to enforce there.

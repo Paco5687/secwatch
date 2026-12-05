@@ -56,6 +56,8 @@ SIGNATURES = [
 _last_action = {}     # action -> last-run ts (min interval between same action)
 _seen_kernel = set()  # dedup kernel-line hashes within a run
 _last_snapshot = 0.0
+_last_swapin = None   # (ts, pswpin) at the previous poll, for the swap-in rate
+_swap_noted = None    # severity swap_exhausted was reported at this episode, if any
 
 
 def _run(cmd, timeout=20):
@@ -169,6 +171,95 @@ def _swap_top(n=5):
     return ", ".join(f"{c}[{p}] {kb // 1024}MB" for kb, c, p in procs[:n])
 
 
+def _swap_on_disk_mb():
+    """MB of swap in use on disk (files and partitions) — the slow kind, where a
+    swap-in storm hurts. zram is compressed RAM and is left out."""
+    used = 0
+    try:
+        for ln in open("/proc/swaps").readlines()[1:]:
+            p = ln.split()
+            if len(p) >= 4 and "zram" not in p[0]:
+                used += int(p[3])                 # kB
+    except (OSError, ValueError):
+        return 0
+    return used // 1024
+
+
+_PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _swapin_mb_s(now=None):
+    """Swap-in rate (MB/s) since the previous call: how fast swapped pages are
+    being read back. None on the first call or if /proc/vmstat is unreadable."""
+    global _last_swapin
+    now = now or time.time()
+    pages = None
+    try:
+        for ln in open("/proc/vmstat"):
+            if ln.startswith("pswpin "):
+                pages = int(ln.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    if pages is None:
+        return None
+    prev, _last_swapin = _last_swapin, (now, pages)
+    if prev is None or now <= prev[0] or pages < prev[1]:
+        return None
+    return (pages - prev[1]) * _PAGE / 1048576 / (now - prev[0])
+
+
+def _check_swap(mi):
+    """swap_exhausted: out of swap headroom, reported ONCE per episode.
+
+    Full swap is a state, not an event. The first cut re-reported it every poll:
+    on this host 24GB of swap sat full for two weeks while nothing read it back
+    (swap-in ~0, PSI 0), and it fired 5,151 times in 30 days, each with a
+    forensic snapshot. Its advice, "add MemoryMax=", was also backwards: that
+    caps RAM, and the kernel enforces it by swapping the unit out.
+
+    Now it reports once when headroom runs out and re-arms only after headroom
+    is back above twice the floor. The swap-in rate sets the severity: pages
+    being read back from a full swap are worth a snapshot (high), idle pages
+    parked there are not (medium). An idle episode that turns busy escalates
+    once to high. The freeze itself is mem_stall's job (PSI).
+    """
+    global _swap_noted
+    swapin = _swapin_mb_s()                  # sample every poll to keep the rate current
+    total = mi.get("SwapTotal", 0)
+    free_mb = mi.get("SwapFree", 0) // 1024
+    floor = config.KERNWATCH_SWAP_FREE_MB
+    if not total or free_mb > 2 * floor:
+        _swap_noted = None                   # headroom is back: re-arm
+        return None
+    if free_mb > floor or swapin is None:
+        return None
+    hot = swapin >= config.KERNWATCH_SWAPIN_MB_S
+    sev = "high" if hot else "medium"
+    if _swap_noted in (sev, "high"):         # already said this (or worse) this episode
+        return None
+    _swap_noted = sev
+    disk_mb = _swap_on_disk_mb()
+    if hot:
+        head = (f"Swap is full and pages are being read back from it ({swapin:.1f} MB/s)"
+                + (f"; with {disk_mb}MB on disk, that is how a swap-thrash freeze starts"
+                   if disk_mb else "")
+                + ". Watch for a mem_stall alert.")
+    else:
+        head = ("Swap is full, but nothing is reading it back: it is idle memory parked "
+                "in swap, not a freeze risk by itself. kernwatch reports again if pages "
+                "start coming back; mem_stall is the alert that means trouble.")
+    return {
+        "category": "swap_exhausted", "severity": sev,
+        "trigger": (f"only {free_mb}MB swap free of {total // 1024}MB (<= {floor}MB), "
+                    + (f"{disk_mb}MB of it on disk" if disk_mb else "none of it on disk")
+                    + f"; swap-in {swapin:.1f} MB/s"),
+        "rec": (head + " Top swap holders: " + (_swap_top() or "n/a")
+                + ". To free swap, restart the largest holder (its swapped pages are dropped)"
+                " or reboot. To stop a service refilling it, set systemd MemorySwapMax= on it;"
+                " MemoryMax=/MemoryHigh= limit RAM and push the excess INTO swap.")}
+
+
 def _max_temp():
     hi = 0.0
     try:
@@ -211,7 +302,8 @@ def check_resources():
     #
     # Deliberately NOT alerting on "swap % used" alone: a box can sit at 92%
     # swap indefinitely and be perfectly healthy. What matters is whether the
-    # system is actually STALLING (PSI), or has no swap headroom left at all.
+    # system is actually STALLING (PSI). Running out of headroom is reported
+    # once, by _check_swap, not every poll.
     # Trigger on a SUSTAINED stall, not an instantaneous one. The first cut used
     # `full avg10 >= 10`, which is ~1 second of stall in a 10s window — on a zram
     # box that is the compressor doing its job, not a freeze. It fired 22 times in
@@ -233,17 +325,9 @@ def check_resources():
             "rec": ("A swap-thrash freeze may be starting. Top swap holders: "
                     + (_swap_top() or "n/a")
                     + ". Consider restarting the largest one, or lower vm.swappiness.")})
-    swap_total = mi.get("SwapTotal", 0)
-    swap_free_mb = mi.get("SwapFree", 0) // 1024
-    if swap_total and swap_free_mb <= config.KERNWATCH_SWAP_FREE_MB:
-        findings.append({
-            "category": "swap_exhausted", "severity": "high",
-            "trigger": (f"only {swap_free_mb}MB swap free of "
-                        f"{swap_total // 1024}MB (<= {config.KERNWATCH_SWAP_FREE_MB}MB)"),
-            "rec": ("No swap headroom — one memory burst can wedge the box with no "
-                    "OOM kill and no logs. Top swap holders: "
-                    + (_swap_top() or "n/a")
-                    + ". Restart the worst offender or add a systemd MemoryMax= to it.")})
+    swap = _check_swap(mi)
+    if swap:
+        findings.append(swap)
 
     try:
         load1 = float(open("/proc/loadavg").read().split()[0])

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="secwatch dashboard — overview" width="860">
+  <img src="docs/screenshots/threatmap.png" alt="secwatch home page: a live map of attacks on your server, with the inbound threat level" width="860">
 </p>
 
 ---
@@ -53,6 +53,21 @@ mitigation *aid*, not a firewall or a patch manager.
 
 ## Features
 
+- **Live threat map** — the home page draws every attack as an arc from the
+  attacker's location to yours: Live (the last 15 minutes replayed), last hour, or
+  last 24 hours, with top countries, most-targeted ports, a live feed, the busiest
+  sources (location, provider, AbuseIPDB link) and a fixed-rule LOW / MEDIUM / HIGH
+  inbound threat level. The level follows your IDS's own alert priorities, and a
+  surge means many new attacking addresses, not one noisy host. Offline geolocation
+  (DB-IP Lite, auto-downloaded monthly; or your own MaxMind GeoLite2 files). Your
+  own addresses are never drawn.
+- **Perimeter firewall feed** — point **pfSense** (or OPNsense) remote syslog at
+  secwatch and every WAN block plus every **Snort/Suricata** alert shows up on the
+  map. Observation only — nothing it receives can ban or alert, so a spoofed syslog
+  packet can't be turned against you. An optional systemd socket unit keeps the
+  port open while secwatch restarts (pfSense stops sending to a server that once
+  answered "port unreachable"), and secwatch warns you if the firewall goes quiet.
+  See [docs/pfsense.md](docs/pfsense.md).
 - **Edge detection + auto-ban** — vuln probes, path scanning, floods, credential
   stuffing, secret-file probes (`.env`/`.git`/…), and declarative per-endpoint
   rules (login brute force, admin abuse, API scraping, IDOR enumeration). Hostile
@@ -67,13 +82,19 @@ mitigation *aid*, not a firewall or a patch manager.
 - **Host & EDR-lite** — SSH/auth monitoring; a persistence baseline (systemd
   units, SUID, `ld.so.preload`, cron, shell rc, UID-0 accounts); process
   signatures (reverse shells, miners, temp-dir execs); new-egress/C2 awareness.
+- **Kernel & hang early-warning** — kernel-log faults (OOM, IOMMU/DMA, lockups,
+  storage and PCIe errors, thermal) and the precursors of a freeze: memory-pressure
+  stalls, swap exhaustion, stuck I/O, a full disk. It saves a forensic snapshot the
+  moment one appears, so a hang leaves something to read. Its advice names the
+  right fix (`MemorySwapMax=`, not `MemoryMax=`, for a unit filling swap).
+  Safe self-repairs such as disk cleanup are opt-in.
 - **File integrity** — webshell/dropped-script detection in web roots + ransomware
   canaries.
 - **CVE awareness** — Trivy-scans the **host's OS packages** (no Docker needed)
   *and* running container images, reports only fixable HIGH/CRITICAL CVEs, and
   flags the ones on the CISA KEV list (actively exploited in the wild).
-- **Watchdogs** — alerts if the access log goes silent or the proxy's route config
-  changes unexpectedly.
+- **Watchdogs** — alerts if the access log goes silent, the firewall feed stops,
+  or the proxy's route config changes unexpectedly.
 - **Prometheus metrics** — `GET /metrics` exposes events, bans, CVE findings, and
   cluster state for scraping; ship-ready **Grafana dashboard** in `deploy/`. Gated by
   loopback / a bearer token so it's never open on a public interface.
@@ -144,7 +165,8 @@ Configuring by hand? `cp secwatch.example.yaml secwatch.yaml`, edit it (or run
 
 Want to look before you point it at real logs? Demo mode seeds a throwaway DB with
 realistic synthetic activity (probes, brute force, a webshell, bans from several
-sources, a KEV CVE) and serves the dashboard — no config, no real data:
+sources, a KEV CVE, and a day of firewall blocks for the threat map) and serves the
+dashboard — no config, no real data:
 
 ```bash
 git clone https://github.com/Paco5687/secwatch && cd secwatch
@@ -153,7 +175,7 @@ python -m secwatch.demo        # → http://127.0.0.1:8931/
 ```
 
 It binds loopback with auth off and uses a separate `demo.db`, so it never touches a
-real deployment.
+real deployment. The map uses built-in demo locations, so it works offline too.
 
 ## Configuration
 
@@ -366,6 +388,16 @@ Full how-to guides live in the **[Wiki](https://github.com/Paco5687/secwatch/wik
 installation, configuration reference, log sources (multi-source + dashboard),
 detection & bans, dashboard auth, CVE/LLM/crowd-intel, Docker & deployment modes,
 and troubleshooting.
+
+Setting up the firewall feed: [docs/pfsense.md](docs/pfsense.md).
+
+### Data credits
+
+- Map outlines: [Natural Earth](https://www.naturalearthdata.com/) 1:110m countries
+  (public domain), bundled as `secwatch/static/world.json` (`tools/build_world.py`).
+- IP geolocation: [IP Geolocation by DB-IP](https://db-ip.com) (DB-IP Lite,
+  CC BY 4.0), downloaded at runtime and never redistributed in this repository. The
+  dashboard shows the attribution the licence requires.
 
 ## Requirements
 

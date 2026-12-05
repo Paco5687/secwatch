@@ -114,13 +114,16 @@ kernwatch:
   # swap-in storm blocks every task (journald included — hence no evidence).
   # MemAvailable stays healthy-looking throughout, so PSI is the signal that works.
   # Note swap %-USED is deliberately not a trigger: a host can idle at 92% swap for
-  # weeks and be fine. Running out of swap HEADROOM is what's dangerous.
+  # weeks and be fine. Even FULL swap is harmless while nothing reads it back, so
+  # running out of headroom is reported once per episode (not every poll), and is
+  # high severity only if pages are being swapped back in at the same time.
   # A real thrash pins PSI 'full' near 100% for MINUTES. A 10-second window at
   # 11% is ~1 second of stall — on a zram host that is the compressor working,
   # not a freeze, and it fires hourly. So trigger on the SUSTAINED figure.
   # psi_full_avg60: 20.0    # % of the last 60s with EVERY task stalled (the real signal)
   # psi_full_avg10: 60.0    # severe instantaneous stall, as a secondary trip
-  # swap_free_mb: 256       # alert when free swap drops below this floor
+  # swap_free_mb: 256       # report once when free swap drops below this floor
+  # swapin_mb_s: 1.0        # swap-in rate (MB/s) that makes a full swap high severity
 
 update:
   auto: false               # check the origin on a schedule and update if behind
@@ -362,3 +365,35 @@ crowd:
   consume: true           # pull + block the consensus community list
   pull_interval: 3600
   ban_ttl_hours: 72       # community bans expire (self-heal)
+
+# Perimeter firewall feed (pfSense / OPNsense remote syslog) for the threat map.
+# Observation only: what arrives here never bans or alerts (syslog is spoofable
+# UDP). Refuses to start unless allowed_senders is set. Setup: docs/pfsense.md.
+# YAML-only (not editable from the Settings page).
+firewall_log:
+  enabled: false
+  listen: "192.168.1.10:5514"      # this host's address on the firewall's side; loopback by default
+  allowed_senders: ["192.168.1.1"] # your firewall — anything else is dropped unread
+  interfaces: []                   # e.g. [igb0] to keep only WAN-interface blocks; [] = all
+  retention_days: 7
+  max_rate: 500                    # datagrams/second accepted; the excess is counted and dropped
+  silence_alert_minutes: 10        # warn when blocks stop for this long (scaled to the usual rate); 0 = off
+
+# Offline IP geolocation for the threat map. By default secwatch downloads the
+# free DB-IP Lite databases (CC BY 4.0, no account) into geoip.dir once a month.
+# To use MaxMind GeoLite2 instead, point city_db/asn_db at your .mmdb files —
+# secwatch never auto-updates a database it didn't download itself.
+geoip:
+  auto_update: true
+  # dir: data/geoip
+  # city_db: /var/lib/GeoIP/GeoLite2-City.mmdb
+  # asn_db: /var/lib/GeoIP/GeoLite2-ASN.mmdb
+
+# Threat map (dashboard home page).
+threat_map:
+  # Where the arcs land. Unset = the location of the WAN address the firewall
+  # feed reports blocks against (city-level at best). Rounded coordinates are fine.
+  # home: {lat: 41.88, lon: -87.63, label: Home}
+  # Sources never drawn: your phone's carrier egress, your VPN provider, an uptime
+  # monitor. Trusted nets, the never-ban allowlist and Cloudflare are hidden too.
+  hide_nets: []

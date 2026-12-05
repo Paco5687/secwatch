@@ -1,6 +1,7 @@
 """FastAPI app: JSON API + single-page dashboard, plus the background pipeline."""
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -15,9 +16,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, auth, auditwatch, authwatch, ban, cluster,
-               config, cvewatch, db, detect, dockerwatch, fimwatch, healthwatch,
-               heartbeat, hostwatch, kernwatch, llm_analysis, logsources, metrics,
-               notifiers, parser, posture, procwatch, tailer, update)
+               config, cvewatch, db, detect, dockerwatch, fimwatch, fwlog, geoip,
+               healthwatch, heartbeat, hostwatch, kernwatch, llm_analysis, logsources,
+               metrics, notifiers, parser, posture, procwatch, tailer, threatmap, update)
 
 log = logging.getLogger("secwatch.web")
 
@@ -99,6 +100,18 @@ async def analysis_task():
     while True:
         await run_analysis_bg("scheduled")
         await asyncio.sleep(config.LLM_ANALYSIS_INTERVAL)
+
+
+async def geoip_task():
+    """Keep the DB-IP Lite databases current (checked every 6h, fetched monthly).
+    The first check waits a minute so short-lived test/CI instances never pull
+    the ~65 MB download."""
+    if not config.GEOIP_AUTO_UPDATE:
+        return
+    await asyncio.sleep(60)
+    while True:
+        await asyncio.to_thread(geoip.refresh)
+        await asyncio.sleep(6 * 3600)
 
 
 # A path that no real backend has, but a catch-all SPA will 200 with its shell.
@@ -225,6 +238,34 @@ async def edge_silence_task(engine):
             alerted = False
 
 
+async def firewall_silence_task(engine):
+    """Warn when the perimeter firewall stops sending its blocks (see
+    fwlog.silence_status) — the map would otherwise just go quiet."""
+    await asyncio.sleep(120)              # let a (re)started feed deliver first
+    alerted = False
+    while True:
+        try:
+            s = fwlog.silence_status(engine.conn)
+        except Exception:
+            log.exception("firewall silence check failed")
+            s = {"alert": alerted}            # keep the current state; retry next minute
+        if s["alert"] and not alerted:
+            engine.emit(
+                "", "health_fwlog_silent", "high",
+                f"No firewall blocks received for {s['silent_secs'] // 60} min "
+                f"(usually ~{s['rate_per_min']:g}/min) on udp {config.FWLOG_LISTEN}. "
+                f"The firewall has most likely stopped sending: pfSense's syslogd drops "
+                f"a remote destination after a failed send. Restart syslogd on the "
+                f"firewall (Status → Services) and check remote logging is still on.",
+                host="firewall")
+            alerted = True
+        elif alerted and not s["alert"]:
+            engine.emit("", "health_fwlog_recovered", "info",
+                        "Firewall blocks are arriving again.", host="firewall")
+            alerted = False
+        await asyncio.sleep(60)
+
+
 async def catchall_task(engine):
     """Classify hosts that served a 200 to a probe path, so probe 'hits' on
     SPA catch-all hosts are downgraded from high (alert+ban) to low (noise)."""
@@ -301,6 +342,8 @@ async def maintenance_task(conn):
                      (int(now // 60) - config.IP_MINUTE_RETENTION_HOURS * 60,))
         conn.execute("DELETE FROM traffic WHERE minute < ?",
                      (int(now // 60) - config.EVENT_RETENTION_DAYS * 1440,))
+        conn.execute("DELETE FROM fw_events WHERE ts < ?",
+                     (now - config.FWLOG_RETENTION_DAYS * 86400,))
         conn.commit()
 
 
@@ -404,7 +447,12 @@ async def lifespan(app: FastAPI):
         spawn("cluster", cluster_task),
         spawn("cluster_leaf", leaf_forward_task),
         spawn("update", update_task),
+        spawn("geoip", geoip_task),
     ]
+    if config.FWLOG_ENABLED:  # perimeter firewall syslog → threat map (observation only)
+        tasks.append(spawn("firewall_log", lambda: fwlog.run(conn)))
+        if config.FWLOG_SILENCE_MINUTES:
+            tasks.append(spawn("firewall_silence", lambda: firewall_silence_task(engine)))
     if config.POSTURE_ENABLED:
         tasks.append(spawn("posture", posture.PostureWatcher(engine, conn).run))
     if config.HEARTBEAT_URL:  # dead-man's-switch — only if the user configured a monitor
@@ -605,6 +653,9 @@ def _rule_category(rule):
         return "cve"
     if r.startswith("health") or r == "task_died":
         return "system"          # secwatch's own subsystems, not the host's
+    if r.startswith("kern_"):
+        return "system"          # kernwatch: kernel faults and hang precursors (memory,
+                                 # swap, disk, lockups), which used to fall through to edge
     if (r.startswith(("ssh", "host_", "docker_", "egress", "exec_", "proc",
                       "audit", "persist"))
             or r in ("sudo", "new_user", "priv_group", "unit_failed",
@@ -1028,6 +1079,7 @@ def uiconfig():
         "ban_actuator": config.BAN_ACTUATOR,
         "autoban": config.AUTOBAN,
         "sources": len(config.LOG_SOURCES),
+        "firewall_log": config.FWLOG_ENABLED,
         "update_available": healthwatch.STATE.get("update_available", False),
     }
 
@@ -1118,6 +1170,21 @@ def overview(hours: int = Query(24, ge=1, le=336)):
         conn.close()
 
 
+@app.get("/api/threatmap")
+async def threat_map(window: str = Query("24h", pattern="^(live|1h|24h)$")):
+    """Home-page threat map: attacking sources (firewall blocks, IDS alerts, edge
+    detections) with locations, top countries/ports, a live feed and a
+    fixed-rule threat level. Read-only."""
+    def _build():
+        conn = db.connect(readonly=True)
+        try:
+            return threatmap.build(conn, window,
+                                   is_edge_rule=lambda r: _rule_category(r) == "edge")
+        finally:
+            conn.close()
+    return await asyncio.to_thread(_build)
+
+
 @app.get("/api/ipinfo")
 async def ipinfo(ip: str = Query(..., min_length=3, max_length=64)):
     """Everything we know about one IP — the drill-down dossier."""
@@ -1159,7 +1226,8 @@ async def ipinfo(ip: str = Query(..., min_length=3, max_length=64)):
             return {"ip": ip, "hours": 24, "requests": req, "s4xx": err,
                     "series": series, "events": evs, "ban": ban_row,
                     "ban_source": ban_source, "allowlisted": allowlist.matches(ip),
-                    "trusted": detect.is_trusted(ip), "last_seen": last}
+                    "trusted": detect.is_trusted(ip), "last_seen": last,
+                    "firewall": threatmap.ip_detail(conn, ip, now)}
         finally:
             conn.close()
 
@@ -1608,8 +1676,12 @@ async def selftest_firedrill():
 
 # ---- static SPA (secwatch/static/) ---------------------------------------
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
-# version-stamped at import so asset URLs (?v=) bust browser caches on upgrade
-_INDEX_HTML = (_STATIC_DIR / "index.html").read_text().replace("__V__", __version__)
+# Stamped at import so asset URLs (?v=) bust browser caches. The version alone
+# missed changes deployed between releases, so the stamp adds a hash of the files.
+_ASSET_V = __version__ + "-" + hashlib.sha256(b"".join(
+    p.read_bytes() for p in sorted(_STATIC_DIR.iterdir()) if p.is_file())).hexdigest()[:8]
+_INDEX_HTML = ((_STATIC_DIR / "index.html").read_text()
+               .replace("__ASSET_V__", _ASSET_V).replace("__V__", __version__))
 
 
 @app.get("/", response_class=HTMLResponse)

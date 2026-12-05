@@ -7,7 +7,9 @@ of demand woke them all at once and the swap-in storm blocked every task —
 including journald and secwatch, which is why the freeze left no evidence.
 
 The anti-noise requirement is just as important: this host idles at 92% swap used
-and is perfectly healthy, so swap %-used must never be a trigger on its own.
+and is perfectly healthy, so swap %-used must never be a trigger on its own. Nor is
+FULL swap, while nothing reads it back: it is reported once per episode, not every
+poll (it fired 5,151 times in 30 days on idle, full zram before that changed).
 """
 from secwatch import config, kernwatch
 
@@ -18,10 +20,13 @@ def _mem(swap_total_kb=8388608, swap_free_kb=4194304, avail_pct=80):
             "SwapTotal": swap_total_kb, "SwapFree": swap_free_kb}
 
 
-def _setup(monkeypatch, psi, mem, tmp_path):
+def _setup(monkeypatch, psi, mem, tmp_path, swapin=0.0, disk_mb=0):
     monkeypatch.setattr(kernwatch, "_psi", lambda kind="memory": psi)
     monkeypatch.setattr(kernwatch, "_meminfo", lambda: mem)
     monkeypatch.setattr(kernwatch, "_swap_top", lambda n=5: "openclaw[1684] 771MB")
+    monkeypatch.setattr(kernwatch, "_swapin_mb_s", lambda now=None: swapin)
+    monkeypatch.setattr(kernwatch, "_swap_on_disk_mb", lambda: disk_mb)
+    monkeypatch.setattr(kernwatch, "_swap_noted", None)
     monkeypatch.setattr(kernwatch, "_dstate_count", lambda: 0)
     monkeypatch.setattr(kernwatch, "_max_temp", lambda: 40.0)
     monkeypatch.setattr(kernwatch.shutil, "disk_usage",
@@ -29,6 +34,15 @@ def _setup(monkeypatch, psi, mem, tmp_path):
     monkeypatch.setattr(config, "KERNWATCH_PSI_FULL_60", 20.0)
     monkeypatch.setattr(config, "KERNWATCH_PSI_FULL_10", 60.0)
     monkeypatch.setattr(config, "KERNWATCH_SWAP_FREE_MB", 256)
+    monkeypatch.setattr(config, "KERNWATCH_SWAPIN_MB_S", 1.0)
+
+
+def _swap_findings():
+    return [x for x in kernwatch.check_resources() if x["category"] == "swap_exhausted"]
+
+
+def _set_mem(monkeypatch, mem):
+    monkeypatch.setattr(kernwatch, "_meminfo", lambda: mem)
 
 
 def _cats(findings):
@@ -61,12 +75,107 @@ def test_stall_fires_even_when_memavailable_looks_healthy(monkeypatch, tmp_path)
     assert "mem_pressure" not in cats                    # the old check is blind here
 
 
-def test_swap_headroom_exhausted_fires(monkeypatch, tmp_path):
+def test_full_idle_swap_is_reported_once(monkeypatch, tmp_path):
+    """THE regression: 24GB of zram + disk swap sat full for two weeks with
+    nothing reading it back (swap-in ~0, PSI 0), and the old rule re-reported it
+    every poll — 5,151 times in 30 days, each with a forensic snapshot."""
     _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
-           _mem(swap_free_kb=102400), tmp_path)          # 100MB free
-    f = [x for x in kernwatch.check_resources() if x["category"] == "swap_exhausted"]
+           _mem(swap_free_kb=102400), tmp_path, swapin=0.0)   # 100MB free, idle
+    f = _swap_findings()
     assert f and "100MB swap free" in f[0]["trigger"]
-    assert "MemoryMax" in f[0]["rec"]                    # actionable remedy
+    assert f[0]["severity"] == "medium"                  # no snapshot for parked pages
+    assert "nothing is reading it back" in f[0]["rec"]
+    for _ in range(10):                                  # every later poll stays quiet
+        assert _swap_findings() == []
+
+
+def test_advice_points_at_memoryswapmax_not_memorymax(monkeypatch, tmp_path):
+    """The old advice, "add MemoryMax=", made it worse: MemoryMax/MemoryHigh cap
+    RAM, and the kernel enforces them by swapping the unit out."""
+    _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
+           _mem(swap_free_kb=102400), tmp_path)
+    rec = _swap_findings()[0]["rec"]
+    assert "MemorySwapMax=" in rec
+    assert "push the excess INTO swap" in rec            # MemoryMax named only as a warning
+    assert "openclaw[1684] 771MB" in rec                 # still names the holders
+
+
+def test_full_swap_being_read_back_is_high(monkeypatch, tmp_path):
+    """Pages coming back out of a full swap, with some of it on disk: that is
+    how the swap-thrash freeze starts, so it is high and gets a snapshot."""
+    _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
+           _mem(swap_free_kb=51200), tmp_path, swapin=12.0, disk_mb=8191)
+    f = _swap_findings()
+    assert f and f[0]["severity"] == "high"
+    assert "8191MB of it on disk" in f[0]["trigger"]
+    assert "swap-in 12.0 MB/s" in f[0]["trigger"]
+    assert "swap-thrash freeze starts" in f[0]["rec"]
+
+
+def test_idle_full_swap_that_turns_busy_escalates_once(monkeypatch, tmp_path):
+    """After the calm note, pages starting to come back is new information:
+    say so once, at high. Then stay quiet whether it calms down or flares again."""
+    _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
+           _mem(swap_free_kb=102400), tmp_path, swapin=0.0, disk_mb=8191)
+    assert [f["severity"] for f in _swap_findings()] == ["medium"]
+    monkeypatch.setattr(kernwatch, "_swapin_mb_s", lambda now=None: 9.5)
+    assert [f["severity"] for f in _swap_findings()] == ["high"]
+    for rate in (9.5, 0.0, 20.0):
+        monkeypatch.setattr(kernwatch, "_swapin_mb_s", lambda now=None, r=rate: r)
+        assert _swap_findings() == []
+
+
+def test_rearms_only_after_headroom_recovers(monkeypatch, tmp_path):
+    """Report again only once swap has freed up (above 2x the floor) and filled
+    again, so hovering around the floor can't flap."""
+    _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
+           _mem(swap_free_kb=102400), tmp_path)
+    assert len(_swap_findings()) == 1
+    _set_mem(monkeypatch, _mem(swap_free_kb=400 * 1024))     # above floor, below 2x
+    assert _swap_findings() == []
+    _set_mem(monkeypatch, _mem(swap_free_kb=102400))         # back down: still the same episode
+    assert _swap_findings() == []
+    _set_mem(monkeypatch, _mem(swap_free_kb=1024 * 1024))    # 1GB free: re-armed
+    assert _swap_findings() == []
+    _set_mem(monkeypatch, _mem(swap_free_kb=102400))         # a new episode
+    assert len(_swap_findings()) == 1
+
+
+def test_waits_for_a_swap_in_reading(monkeypatch, tmp_path):
+    """The first poll after a start has no rate yet; wait one poll rather than
+    guess the severity."""
+    _setup(monkeypatch, {"full_avg10": 0.0, "full_avg60": 0.0},
+           _mem(swap_free_kb=102400), tmp_path, swapin=None)
+    assert _swap_findings() == []
+    monkeypatch.setattr(kernwatch, "_swapin_mb_s", lambda now=None: 0.0)
+    assert len(_swap_findings()) == 1
+
+
+def _fake_open(monkeypatch, name, text):
+    import builtins
+    import io
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda p, *a, **k: (
+        io.StringIO(text) if str(p) == name else real_open(p, *a, **k)))
+
+
+def test_swapin_rate_from_vmstat(monkeypatch):
+    monkeypatch.setattr(kernwatch, "_last_swapin", None)
+    monkeypatch.setattr(kernwatch, "_PAGE", 4096)
+    _fake_open(monkeypatch, "/proc/vmstat", "pswpin 1000\npswpout 5000\n")
+    assert kernwatch._swapin_mb_s(now=1000.0) is None    # no baseline yet
+    _fake_open(monkeypatch, "/proc/vmstat", "pswpin 16360\npswpout 5000\n")
+    assert kernwatch._swapin_mb_s(now=1060.0) == 1.0     # 15360 pages = 60MB in 60s
+    _fake_open(monkeypatch, "/proc/vmstat", "pswpin 5\n")   # counter went backwards
+    assert kernwatch._swapin_mb_s(now=1120.0) is None
+
+
+def test_swap_on_disk_ignores_zram(monkeypatch):
+    _fake_open(monkeypatch, "/proc/swaps",
+               "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+               "/swap.img                               file\t\t8388604\t\t8387580\t\t-1\n"
+               "/dev/zram0                              partition\t16777212\t16777208\t100\n")
+    assert kernwatch._swap_on_disk_mb() == 8190
 
 
 def test_no_swap_configured_never_alerts(monkeypatch, tmp_path):

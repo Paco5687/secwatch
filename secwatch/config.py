@@ -261,7 +261,8 @@ KERNWATCH_TEMP_WARN = int(_s(None, "kernwatch.temp_warn", 90))         # °C
 # Swap-thrash freeze detection. PSI ("full" = every task stalled on memory) is the
 # signal that actually predicts the hang; MemAvailable stays healthy-looking right
 # up to the freeze. Swap %-used is NOT a trigger — a box can idle at 92% swap for
-# weeks; running OUT of swap headroom is what's dangerous.
+# weeks. Running OUT of headroom is reported once per episode, and is high only
+# when pages are being read back (swap-in at or above swapin_mb_s).
 # A real thrash pins `full` near 100% for MINUTES. A 10s window at 11% is ~1
 # second of stall — on zram that is the compressor working, not a freeze, and it
 # fired hourly. Key off the SUSTAINED (60s) figure, with a high instantaneous
@@ -269,6 +270,7 @@ KERNWATCH_TEMP_WARN = int(_s(None, "kernwatch.temp_warn", 90))         # °C
 KERNWATCH_PSI_FULL_60 = float(_s(None, "kernwatch.psi_full_avg60", 20.0))  # sustained stall
 KERNWATCH_PSI_FULL_10 = float(_s(None, "kernwatch.psi_full_avg10", 60.0))  # severe instantaneous
 KERNWATCH_SWAP_FREE_MB = int(_s(None, "kernwatch.swap_free_mb", 256))    # headroom floor
+KERNWATCH_SWAPIN_MB_S = float(_s(None, "kernwatch.swapin_mb_s", 1.0))    # "being read back"
 KERNWATCH_SNAPSHOT_DIR = DB_PATH.parent / "snapshots"
 KERNWATCH_CURSOR = DB_PATH.parent / "kernwatch.cursor"
 
@@ -404,6 +406,42 @@ CRAWLER_DOMAINS = [d.strip().lower().strip(".") for d in _list(
     None, "ban.crawler_domains",
     ["googlebot.com", "google.com", "search.msn.com", "applebot.apple.com",
      "yandex.ru", "yandex.net", "yandex.com"]) if d.strip()]
+
+# ---- perimeter firewall / IDS log feed (pfSense, OPNsense) ---------------
+# Receives the firewall's remote syslog (filterlog blocks + Snort/Suricata
+# alerts) for the threat map. Observation only: nothing from this feed bans or
+# alerts (syslog is spoofable UDP). Security-relevant → YAML-only, not editable
+# from the Settings page. The listener refuses to start without allowed_senders.
+FWLOG_ENABLED = _bool("SECWATCH_FIREWALL_LOG", "firewall_log.enabled", False)
+FWLOG_LISTEN = str(_s(None, "firewall_log.listen", "127.0.0.1:5514"))
+FWLOG_ALLOWED_SENDERS = _list(None, "firewall_log.allowed_senders", [])
+FWLOG_INTERFACES = _list(None, "firewall_log.interfaces", [])   # empty = every interface
+FWLOG_RETENTION_DAYS = int(_s(None, "firewall_log.retention_days", 7))
+FWLOG_MAX_RATE = int(_s(None, "firewall_log.max_rate", 500))   # datagrams/s accepted
+# Warn when the firewall's blocks stop arriving for at least this long (and its
+# usual rate says ≥20 should have). 0 turns the warning off.
+FWLOG_SILENCE_MINUTES = int(_s(None, "firewall_log.silence_alert_minutes", 10))
+
+# ---- IP geolocation (threat map) -----------------------------------------
+# Offline .mmdb lookups. Default: DB-IP Lite (free, CC BY 4.0), downloaded into
+# geoip.dir monthly. Point city_db/asn_db at MaxMind GeoLite2 files instead if
+# you have them — secwatch never auto-updates a database it didn't download.
+GEOIP_DIR = Path(_s(None, "geoip.dir", str(DB_PATH.parent / "geoip")))
+GEOIP_CITY_DB = str(_s("SECWATCH_GEOIP_CITY_DB", "geoip.city_db",
+                       str(GEOIP_DIR / "dbip-city-lite.mmdb")))
+GEOIP_ASN_DB = str(_s("SECWATCH_GEOIP_ASN_DB", "geoip.asn_db",
+                      str(GEOIP_DIR / "dbip-asn-lite.mmdb")))
+GEOIP_AUTO_UPDATE = _bool("SECWATCH_GEOIP_AUTO_UPDATE", "geoip.auto_update", True)
+
+# ---- threat map (dashboard home) -----------------------------------------
+# Where the arcs land. Unset = geolocate the WAN address the firewall feed
+# reports blocks against (city-level at best). Site-specific → secwatch.yaml.
+MAP_HOME_LAT = _y("threat_map.home.lat")
+MAP_HOME_LON = _y("threat_map.home.lon")
+MAP_HOME_LABEL = str(_y("threat_map.home.label", "Home") or "Home")
+# Sources never drawn on the map — your own phone/VPN egress, a monitoring
+# service. Trusted nets, the never-ban allowlist and Cloudflare are hidden too.
+MAP_HIDE_NETS = _list(None, "threat_map.hide_nets", [])
 
 # ---- SSH / auth.log (generic) -------------------------------------------
 SSH_BRUTE_WINDOW, SSH_BRUTE_LIMIT = 600, 8

@@ -29,6 +29,8 @@ RULE_TITLE = {
     "portfolio_enumeration": "Portfolio ID enumeration (IDOR)",
     "edge_silent": "Edge proxy silent — monitoring blind spot",
     "edge_recovered": "Edge proxy logging resumed",
+    "health_fwlog_silent": "Firewall log feed silent — the map has gone blind",
+    "health_fwlog_recovered": "Firewall log feed resumed",
     "host_traefikcfg": "Traefik route config changed",
     "host_systemd": "systemd unit added/changed (persistence?)",
     "host_suid": "SUID/SGID binary set changed",
